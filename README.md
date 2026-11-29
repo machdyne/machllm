@@ -94,8 +94,9 @@ openFPGALoader -c dirtyJtag build/sergei_ml2_mem90/machllm.bit
 ```
 
 The GGUF is the file Ollama downloads for
-`hf.co/prism-ml/Bonsai-1.7B-gguf:Q1_0`. Bitstreams come in the release
-zips; building one is in [docs/usage.md](docs/usage.md) (synthesis and
+`hf.co/prism-ml/Bonsai-1.7B-gguf:Q1_0`. Bitstreams and the card's files
+(the model, converted) come in the GitHub releases; making a release is
+in [docs/releases.md](docs/releases.md); building one is in [docs/usage.md](docs/usage.md) (synthesis and
 place and route take about 30 minutes; a new firmware goes into a
 placed design in seconds with `make fwbit`).
 

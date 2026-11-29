@@ -115,13 +115,18 @@ module top (
 	// the data lines: driven only while the firmware writes a block
 	wire [3:0] dat_o;
 	wire dat_oe;
-	assign SD_MISO = dat_oe ? dat_o[0] : 1'bz;
+	// each through its own I/O buffer (as PROGRAMN): an inferred tristate on
+	// a pin that is also read gave yosys 0.69 a second driver for SD_MISO
+	// in the 1-bit build ("multiply driven" in nextpnr)
+	wire [3:0] dat_i;
+	BB sd_dat0_bb (.I(dat_o[0]), .T(~dat_oe), .O(dat_i[0]), .B(SD_MISO));
 `ifndef SD_1BIT
-	assign SD_D1 = dat_oe ? dat_o[1] : 1'bz;
-	assign SD_D2 = dat_oe ? dat_o[2] : 1'bz;
-	assign SD_SS = dat_oe ? dat_o[3] : 1'bz;
+	BB sd_dat1_bb (.I(dat_o[1]), .T(~dat_oe), .O(dat_i[1]), .B(SD_D1));
+	BB sd_dat2_bb (.I(dat_o[2]), .T(~dat_oe), .O(dat_i[2]), .B(SD_D2));
+	BB sd_dat3_bb (.I(dat_o[3]), .T(~dat_oe), .O(dat_i[3]), .B(SD_SS));
 `else
-	assign SD_SS = 1'bz;
+	assign dat_i[2:1] = 2'b11;
+	BB sd_dat3_bb (.I(1'b0), .T(1'b1), .O(dat_i[3]), .B(SD_SS));
 `endif
 
 	wire reconfig;
@@ -137,11 +142,7 @@ module top (
 		.ddr3_dqs_p(ddr3_dqs_p), .ddr3_clk_p(ddr3_clk_p),
 		.uart_tx(UART0_TX), .uart_rx(UART0_RX),
 		.sd_sck(SD_SCK), .sd_cmd_o(cmd_o), .sd_cmd_oe(cmd_oe), .sd_cmd_i(SD_MOSI),
-`ifdef SD_1BIT
-		.sd_dat_i({SD_SS, 1'b1, 1'b1, SD_MISO}),
-`else
-		.sd_dat_i({SD_SS, SD_D2, SD_D1, SD_MISO}),
-`endif
+		.sd_dat_i(dat_i),
 		.sd_dat_o(dat_o), .sd_dat_oe(dat_oe),
 		.led(LED_B),
 		.reconfig(reconfig),

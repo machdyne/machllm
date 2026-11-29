@@ -1,0 +1,62 @@
+# A release, built by GitHub when a tag is pushed (docs/releases.md):
+# one job per board (synthesis and placement, with seeds until timing is
+# met: up to a few hours each, side by side), then one that converts the
+# model for the card, writes MANIFEST.json and SHA256SUMS, and publishes
+# the release. If a job fails or runs out of time (six hours), nothing is
+# published: then make that tag on a computer of your own (B).
+name: release
+on:
+  push:
+    tags: ["*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "the tag to build (it must exist)"
+        required: true
+permissions:
+  contents: write
+env:
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+  OSS_CAD: https://github.com/YosysHQ/oss-cad-suite-build/releases/download/2026-10-01/oss-cad-suite-linux-x64-20261001.tgz
+jobs:
+  board:
+    strategy:
+      fail-fast: false
+      matrix:
+        board: [sergei_ml2, mozart_ml2]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+          fetch-depth: 0
+          submodules: recursive
+      - run: sudo apt-get update && sudo apt-get install -y gcc-riscv64-unknown-elf python3-numpy
+      - run: curl -sSL -o /tmp/oss.tgz "$OSS_CAD" && tar -C /tmp -xzf /tmp/oss.tgz
+      - run: PATH=/tmp/oss-cad-suite/bin:$PATH ONLY=bits BOARDS=${{ matrix.board }} tools/release.sh "$TAG"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: board-${{ matrix.board }}
+          path: |
+            build/release/machllm-*.bit
+            build/release/log/
+  publish:
+    needs: board
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+          fetch-depth: 0
+      - run: sudo apt-get update && sudo apt-get install -y python3-numpy zip
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: board-*
+          path: build/release
+          merge-multiple: true
+      - run: ONLY=card tools/release.sh "$TAG"
+      - run: tools/gh-release.sh "$TAG"
+        env:
+          GH_TOKEN: ${{ github.token }}
