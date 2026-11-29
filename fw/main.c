@@ -869,7 +869,7 @@ static void word_flush(void)
 static void text_out(uint8_t c)
 {
 	if (c == '\n') { word_flush(); plat_putc('\n'); col = 0; return; }
-	if (c == '\t') c = ' ';
+	if (c == '\t') { do text_out(' '); while (col & 3); return; }
 	if (c < 0x20 || c == 0x7f) return;
 	if (c == ' ') {
 		word_flush();

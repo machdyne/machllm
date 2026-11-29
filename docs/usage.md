@@ -130,6 +130,9 @@ out), a monitor on the HDMI connector shows 80 x 25 characters
   up to 256 tokens (a few minutes). It catches some mistakes, not all.
 - **F10** asks "Exit to machboot?": **Enter** returns to machboot (the
   FPGA reloads from flash address 0), **Esc** stays.
+- Answers wrap at word boundaries. A line the model starts itself
+  keeps its leading spaces, so code shows indented; a tab moves to the
+  next multiple of four columns (on the serial console as well).
 - The bottom line shows what is happening: "Reading your question"
   with a bar, then "Writing...".
 

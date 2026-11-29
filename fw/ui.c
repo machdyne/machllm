@@ -91,11 +91,13 @@ static void scroll(void)
 		for (int c = 0; c < COLS; c++) UI_CELL[r * COLS + c] = UI_CELL[(r + 1) * COLS + c];
 	clear_rows(bot, bot);
 }
+static int soft;                         /* crow began by wrapping, not by a '\n' */
 static void newline(void)
 {
-	crow++; ccol = LEFT; wstart = -1;
+	crow++; ccol = LEFT; wstart = -1; soft = 0;
 	if (crow > conv_bottom()) { scroll(); crow = conv_bottom(); }
 }
+static void wrap(void) { newline(); soft = 1; }
 static void cursor(int on)
 {
 	if (on) cell(crow, ccol, CURSOR, C_ACC);
@@ -110,14 +112,15 @@ static void put2(int ch, int c2)
 	if (ch == '\n') { newline(); return; }
 	if (ch == ' ') {
 		wstart = -1;
-		if (ccol >= LEFT + WIDTH) { newline(); return; }
-		if (ccol == LEFT) return;             /* no spaces at a line's start */
+		if (ccol >= LEFT + WIDTH) { wrap(); return; }
+		if (ccol == LEFT && soft) return;     /* a wrapped line starts at its word; a new line keeps its indent */
 		cell(crow, ccol++, ' ', ccolour);
 		return;
 	}
 	if (c2) {
 		wstart = -1;
-		if (ccol + 2 > LEFT + WIDTH) newline();
+		if (ccol + 2 > LEFT + WIDTH) wrap();
+		soft = 0;
 		cell(crow, ccol++, ch, ccolour);
 		cell(crow, ccol++, c2, ccolour);
 		return;
@@ -127,7 +130,7 @@ static void put2(int ch, int c2)
 		/* the word goes on to the next line whole, unless it is a line long */
 		int n = ccol - wstart, r0 = crow, w0 = wstart;
 		if (w0 > LEFT && n < WIDTH) {
-			newline();                         /* (a scroll moves the word up a row) */
+			wrap();                            /* (a scroll moves the word up a row) */
 			if (crow == r0) r0--;
 			for (int i = 0; i < n; i++) {
 				UI_CELL[crow * COLS + LEFT + i] = cell_rd(r0, w0 + i);
@@ -136,10 +139,11 @@ static void put2(int ch, int c2)
 			ccol = LEFT + n;
 			wstart = LEFT;
 		} else {
-			newline();
+			wrap();
 			wstart = LEFT;
 		}
 	}
+	soft = 0;
 	cell(crow, ccol++, ch, ccolour);
 }
 static void put(int ch) { put2(ch, 0); }
@@ -254,7 +258,7 @@ static uint32_t u8_cp;
 static int u8_left;
 static void put_cp(uint32_t cp)
 {
-	if (cp < 128) { if (cp >= 32 || cp == '\n') put((int)cp); else if (cp == '\t') put(' '); return; }
+	if (cp < 128) { if (cp >= 32 || cp == '\n') put((int)cp); else if (cp == '\t') do put(' '); while ((ccol - LEFT) & 3); return; }
 	if (zero_width(cp)) return;
 	int gi = g_n ? g_find(cp) : -1;
 	if (gi >= 0) {
@@ -367,7 +371,7 @@ void ui_user(const char *line)
 	if (!ui_on) return;
 	ui_welcome_off();
 	if (crow > 2 || ccol > LEFT) { if (ccol > LEFT) newline(); newline(); }
-	ccolour = C_ACC; puts_c("You:"); newline();
+	ccolour = C_ACC; puts_c("You:"); wrap();
 	ccolour = C_USER;
 	while (*line) { uint8_t c = (uint8_t)*line++; put(c < 128 ? c : '?'); }
 }
@@ -375,7 +379,7 @@ void ui_answer_begin(void)
 {
 	if (!ui_on) return;
 	newline(); newline();
-	ccolour = C_ACC; puts_c("machllm:"); newline();
+	ccolour = C_ACC; puts_c("machllm:"); wrap();   /* (no indent from the answer's first space) */
 	ccolour = C_TEXT;
 	u8_left = 0;
 	cursor(1);

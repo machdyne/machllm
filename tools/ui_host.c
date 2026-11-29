@@ -63,6 +63,10 @@ int main(int argc, char **argv)
 	for (int i = 0; i < 4; i++) { ui_user("And another question?"); answer("Another answer, which is long enough to take a couple of lines on the screen so that the conversation scrolls up and the oldest lines go away at the top of the screen."); }
 	ui_input("", 0, 1);
 	show("after five turns");
+	ui_clear();
+	ui_user("Write a Python function that reverses a string. Only code.");
+	answer(" ```python\ndef reverse(s):\n    if not s:\n        return s\n    return s[::-1]\n```\n\nint f(int n) {\n\tif (n < 2)\n\t\treturn 1;\n\treturn n * f(n - 1);\n}");
+	show("code keeps its indentation");
 	if (argc > 1) {
 		/* the image's glyph table: the header and the table read from the file */
 		FILE *f = fopen(argv[1], "rb");
