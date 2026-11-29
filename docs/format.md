@@ -127,4 +127,4 @@ boundary:
 | V cache | layers x kv_heads x head_dim x v_stride | **transposed**: one Q8 row per dimension, one byte per position |
 | K scales, V scales | layers x kv_heads x ctx x 4 | per position and head: 16-bit mantissa, 16-bit exponent |
 
-Bonsai 1.7B with 512 positions: image 246 MB + caches ~33 MB.
+Bonsai 1.7B with 2,048 positions (the default): image 246 MB + caches ~121 MB.

@@ -10,11 +10,13 @@
 
 BOARD ?= sergei_ml2
 # placement seed and placer options. With the screen (UI=1): MEM_MHZ=75
-# meets timing with seed 3; MEM_MHZ=90 with seed 3 and a stronger timing
-# weight: Sergei ML2 memory side 94.1 MHz, CPU 56.0 (54 needed); Mozart
-# ML2 94.0 and 55.5.
+# meets timing with seed 3; MEM_MHZ=90 with a stronger timing weight and
+# seed 2 on Sergei ML2 (memory side 94.1 MHz, CPU 55.3; 90 and 54
+# needed), seed 3 on Mozart ML2 (93.7, 56.2). On Sergei since the SD
+# host's write path, seed 1 and 3 miss by up to 2% and 5 passes with
+# less margin (91.4, 57.5): placement noise.
 # Results depend on the nextpnr version (these: yowasp-nextpnr-ecp5).
-SEED ?= 3
+SEED ?= $(if $(filter sergei_ml2,$(BOARD)),2,3)
 # the firmware's per-section profiler (:v); off on boards: its RAM is the
 # stack's (make PROFILE=1 fw fwbit for a firmware with it)
 PROFILE ?= 0

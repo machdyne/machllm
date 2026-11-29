@@ -98,10 +98,15 @@ static int32_t H[MLM_MAX_DIM];          /* residual stream */
 static uint32_t h_max;
 static int h_max_ok;
 static int32_t S[MLM_MAX_SCRATCH];      /* q|k|v, norm out, ffn */
-static int32_t ATT[MLM_MAX_CTX];        /* scores, then exp, then coef */
-/* this KV head's K and V scales, copied from main memory once for the
- * query heads that share it (GQA) */
-static uint32_t KS[MLM_MAX_CTX], VS[MLM_MAX_CTX];
+/* attention's scores (then exp, then coef) and this KV head's K and V
+ * scales (copied from main memory once for the query heads that share
+ * it: GQA), MLM_ATT_CH positions each: in S after q, where k and v are
+ * no longer needed once stored in the cache (mlm_init checks the room) */
+static int32_t *ATT;
+static uint32_t *KS, *VS;
+/* kv_store_all's scales and quantised row */
+static uint32_t KVS[2 * MLM_MAX_HEADS + 64];
+uint32_t mlm_att_ch = MLM_ATT_CH;
 static uint32_t ks_row = ~0u, ks_n;
 static int vs_emax;
 /* per cache row (layer x KV head), the largest V-scale exponent of the
@@ -112,9 +117,16 @@ static int16_t VEM[VEM_ROWS];
 
 static int eqh[MLM_MAX_HEADS], ekh[MLM_MAX_HEADS], eoh[MLM_MAX_HEADS];
 static int32_t qf[MLM_MAX_HEADS], kf[MLM_MAX_HEADS];   /* deferred QK-norm factors (0: none) */
-static int16_t NW[MLM_MAX_DIM] __attribute__((aligned(4)));         /* the norm weights in use */
+/* the norm weights in use: in S's last MLM_MAX_DIM / 2 words, which no
+ * norm reads or writes (q and k end before them: mlm_init checks) and
+ * which only v, attention and the FFN overwrite, never between two uses
+ * of the same weights (the QK norms' heads); a step starts without */
+#define NW ((int16_t *)(S + MLM_MAX_SCRATCH - MLM_MAX_DIM / 2))
 static uint32_t nw_off = ~0u;
 static int16_t RT[256] __attribute__((aligned(4)));                 /* this position's RoPE row */
+/* not on a token's path (or not on the board's: the CPU's fallbacks),
+ * compiled for size: the firmware's RAM is nearly full */
+#define MLM_COLD __attribute__((optimize("Os")))
 int mlm_overlap = 1;                    /* engine runs while the CPU works (0: every run waits) */
 int mlm_hw_glu = 1;                     /* SwiGLU in the engine's GLU unit (0: on the CPU) */
 
@@ -286,7 +298,7 @@ static uint32_t v_expcoef(int32_t *a, const uint32_t *b, int n, int32_t smax, in
 }
 
 /* the C loops themselves, whatever mlm_vu is: for tests of the unit */
-uint32_t mlm_vu_ref(int op, const void *a, const void *b, void *d, uint32_t n,
+MLM_COLD uint32_t mlm_vu_ref(int op, const void *a, const void *b, void *d, uint32_t n,
                     int32_t p0, int32_t p1, uint64_t *sum)
 {
 	uint32_t (*save)(int, const void *, const void *, void *, uint32_t, int32_t, int32_t, uint64_t *) = mlm_vu;
@@ -407,7 +419,7 @@ static int rmsnorm(mlm_ctx_t *m, int32_t *dst, const int32_t *src, int n,
 /* SwiGLU on the CPU, exactly glu_spec() (fw/common/eng_spec.h) and the
  * GLU unit: gate in bank 0, up in bank 1; leaves the products in S
  * (exponent: gate's + psh + up's) and returns the shifts. */
-static void glu_cpu(uint32_t n, int sg, int su, int sq, int *psh_o, int *xsh_o)
+MLM_COLD static void glu_cpu(uint32_t n, int sg, int su, int sq, int *psh_o, int *xsh_o)
 {
 	uint32_t smx = 0, pmx = 0;
 	plat_eng_rbank(0);
@@ -442,7 +454,7 @@ static void glu_cpu(uint32_t n, int sg, int su, int sq, int *psh_o, int *xsh_o)
  * (bank 0 is overwritten); returns the number of differences */
 void *mlm_scratch(void) { return S; }
 
-uint32_t mlm_glu_check(uint32_t n, int sg, int su, int sq)
+MLM_COLD uint32_t mlm_glu_check(uint32_t n, int sg, int su, int sq)
 {
 	int cp, cx, hp, hx;
 	glu_cpu(n, sg, su, sq, &cp, &cx);
@@ -501,9 +513,9 @@ static void kv_store_all(mlm_ctx_t *m, int l, const int32_t *k, const int *ek, c
 {
 	const mlm_header_t *hd = m->hdr;
 	int n = hd->head_dim, hp = m->hd_pad, nkv = hd->n_kv_heads;
-	/* in ATT, free until attention (not on the stack: the firmware's
-	 * stack is short, and a step runs under the line editor) */
-	uint32_t *ks = (uint32_t *)ATT, *vs = ks + MLM_MAX_HEADS;
+	/* (not on the stack: the firmware's stack is short, and a step runs
+	 * under the line editor) */
+	uint32_t *ks = KVS, *vs = ks + MLM_MAX_HEADS;
 	uint32_t *qw = vs + MLM_MAX_HEADS;  /* 64 words, aligned for v_kvq8 */
 	int8_t *q = (int8_t *)qw;
 	uint32_t col = (m->pos / 128) * 136 + 8 + (m->pos % 128);
@@ -559,8 +571,94 @@ static void att_load(mlm_ctx_t *m, uint32_t row, uint32_t T)
 	ks_row = row; ks_n = T; vs_emax = vemax;
 	plat_prof(ps_);
 }
+/* attention past mlm_att_ch positions (in pieces of 512): head by head, the scores of all
+ * positions in OUT bank 0 (up to ENG_OUT_MAX), taken out a piece at a
+ * time: one pass for the largest score, then per piece the softmax
+ * numerators, V^T . coef into bank 1, and the pieces' results summed
+ * (residual()'s aligned add); then the 1/sum as for one piece */
+static int residual(int32_t *h, int eh, const int32_t *v, int ev, int n);
+__attribute__((noinline)) MLM_COLD static void attend_long(mlm_ctx_t *m, int l, int32_t *q)
+{
+	const mlm_header_t *hd = m->hdr;
+	int n = hd->head_dim, hp = m->hd_pad, nh = hd->n_heads, g = nh / hd->n_kv_heads;
+	/* pieces of a multiple of 256 positions: a V row's piece then starts
+	 * on a 16-byte boundary (136-byte chunks of 128), as the engine
+	 * needs */
+	uint32_t T = m->pos + 1, CH = mlm_att_ch & ~255u;
+	ks_row = ~0u;                       /* KS and VS hold pieces */
+	for (int h = 0; h < nh; h++) {
+		uint32_t row = (uint32_t)(l * hd->n_kv_heads + h / g);
+		int32_t *o = q + h * n;
+		int32_t as = (int32_t)hd->attn_scale;
+		if (qf[h]) as = (int32_t)(((int64_t)as * qf[h] + (1 << 14)) >> 15);
+		v_mulshr30(o, o, n, as);
+		int exq = to_x(o, n, eqh[h], hp);
+		plat_eng_start(m->kcache + row * m->ctx * m->k_stride, m->k_stride, T, (uint32_t)hp / 32, 8, 0);
+		plat_eng_wait();
+		m->n_dot++; m->dot_rows += T;
+		plat_eng_rbank(0);
+		int s1 = bitlen64(plat_eng_maxabs()) - 31;
+		if (s1 < 0) s1 = 0;
+		exq += s1;
+		uint32_t ksb = m->kscale + row * m->ctx * 4, vsb = m->vscale + row * m->ctx * 4;
+		int vemax = -32768;
+		if (row < VEM_ROWS) vemax = VEM[row];
+		else for (uint32_t c0 = 0; c0 < T; c0 += CH) {
+			uint32_t L = T - c0 < CH ? T - c0 : CH;
+			plat_mem_rd(VS, vsb + c0 * 4, L);
+			for (uint32_t t = 0; t < L; t++) {
+				int ve = (int16_t)(VS[t] >> 16);
+				if (ve > vemax) vemax = ve;
+			}
+		}
+		/* the largest score */
+		int32_t smax = -0x7fffffff;
+		for (uint32_t c0 = 0; c0 < T; c0 += CH) {
+			uint32_t L = T - c0 < CH ? T - c0 : CH;
+			plat_eng_rbank(0);
+			plat_eng_out32_block(ATT, c0, L, s1);
+			plat_mem_rd(KS, ksb + c0 * 4, L);
+			int32_t sm = v_attsc(ATT, KS, (int)L, exq + 16);
+			if (sm > smax) smax = sm;
+		}
+		uint64_t sum = 0;
+		int eo = 0;
+		for (uint32_t c0 = 0; c0 < T; c0 += CH) {
+			uint32_t L = T - c0 < CH ? T - c0 : CH, Lp = (L + 31) & ~31u;
+			plat_eng_rbank(0);
+			plat_eng_out32_block(ATT, c0, L, s1);
+			plat_mem_rd(KS, ksb + c0 * 4, L);
+			plat_mem_rd(VS, vsb + c0 * 4, L);
+			v_attsc(ATT, KS, (int)L, exq + 16);
+			uint64_t sc;
+			uint32_t cmax = v_expcoef(ATT, VS, (int)L, smax, vemax, &sc);
+			sum += sc;
+			int ce = vemax;
+			if (cmax >> 31) {
+				for (uint32_t t = 0; t < L; t++) ATT[t] = (int32_t)((uint32_t)ATT[t] >> 1);
+				ce++;
+			}
+			int ec = to_x(ATT, (int)L, ce, (int)Lp);
+			plat_eng_start(m->vcache + row * n * m->v_stride + c0 / 128 * ENG_CHUNK8, m->v_stride, (uint32_t)n, Lp / 32, 8, 1);
+			plat_eng_wait();
+			m->n_dot++; m->dot_rows += (uint32_t)n;
+			plat_eng_rbank(1);
+			int s2 = bitlen64(plat_eng_maxabs()) - 30;
+			if (s2 < 0) s2 = 0;
+			if (c0 == 0) { plat_eng_out32_block(o, 0, (uint32_t)n, s2); eo = ec + s2; }
+			else { plat_eng_out32_block(ATT, 0, (uint32_t)n, s2); eo = residual(o, eo, ATT, ec + s2, n); }
+		}
+		int rs = bitlen64(sum);
+		int32_t r15 = recip15(sum, rs);
+		v_scale15(o, o, n, r15);
+		eoh[h] = eo - 29 - rs + 30;
+	}
+	plat_eng_rbank(0);
+}
+
 static void attend_all(mlm_ctx_t *m, int l, int32_t *q)
 {
+	if (m->pos + 1 > mlm_att_ch) { attend_long(m, l, q); return; }
 	const mlm_header_t *hd = m->hdr;
 	int n = hd->head_dim, hp = m->hd_pad, nh = hd->n_heads, g = nh / hd->n_kv_heads;
 	uint32_t T = m->pos + 1, Tp = (T + 31) & ~31u;
@@ -674,7 +772,7 @@ static int embed(mlm_ctx_t *m, uint32_t tok, int32_t *dst)
 
 /* ---------------------------------------------------------------- */
 
-void mlm_rewind(mlm_ctx_t *m, uint32_t pos)
+MLM_COLD void mlm_rewind(mlm_ctx_t *m, uint32_t pos)
 {
 	const mlm_header_t *hd = m->hdr;
 	if (pos >= m->pos) return;
@@ -686,17 +784,20 @@ void mlm_rewind(mlm_ctx_t *m, uint32_t pos)
 	 * over the positions that remain */
 	uint32_t rows = hd->n_layers * hd->n_kv_heads;
 	for (uint32_t row = 0; pos && row < rows && row < VEM_ROWS; row++) {
-		plat_mem_rd(VS, m->vscale + row * m->ctx * 4, pos);
 		int vemax = -32768;
-		for (uint32_t t = 0; t < pos; t++) {
-			int ve = (int16_t)(VS[t] >> 16);
-			if (ve > vemax) vemax = ve;
+		for (uint32_t c0 = 0; c0 < pos; c0 += MLM_ATT_CH) {
+			uint32_t L = pos - c0 < MLM_ATT_CH ? pos - c0 : MLM_ATT_CH;
+			plat_mem_rd(VS, m->vscale + (row * m->ctx + c0) * 4, L);
+			for (uint32_t t = 0; t < L; t++) {
+				int ve = (int16_t)(VS[t] >> 16);
+				if (ve > vemax) vemax = ve;
+			}
 		}
 		VEM[row] = (int16_t)vemax;
 	}
 }
 
-int mlm_init(mlm_ctx_t *m, uint32_t ctx)
+MLM_COLD int mlm_init(mlm_ctx_t *m, uint32_t ctx)
 {
 	/* the header in block RAM: it is read all through each step, and
 	 * from main memory every field costs a slow access */
@@ -708,11 +809,18 @@ int mlm_init(mlm_ctx_t *m, uint32_t ctx)
 	if (hd->arch != MLM_ARCH_LLAMA) return -2;
 	if (!ctx || ctx > hd->ctx_max) ctx = hd->ctx_max;
 	if (ctx > MLM_MAX_CTX) ctx = MLM_MAX_CTX;
-	if (ctx > ENG_OUT_MAX || ctx > ENG_X_MAX) return -3;
+	if (ctx > ENG_OUT_MAX) return -3;       /* (the scores of all positions in one bank) */
+	if (mlm_att_ch > MLM_ATT_CH || mlm_att_ch > ENG_X_MAX || mlm_att_ch % 128 || mlm_att_ch < 256) mlm_att_ch = MLM_ATT_CH;
 	if (hd->dim > MLM_MAX_DIM || hd->n_heads > MLM_MAX_HEADS || hd->head_dim > 256) return -4;
 	nw_off = ~0u;                       /* a new model: no weights cached */
 	if (hd->n_heads * hd->head_dim + 2 * hd->n_kv_heads * hd->head_dim > MLM_MAX_SCRATCH ||
+	    hd->n_heads * hd->head_dim + hd->n_kv_heads * hd->head_dim > MLM_MAX_SCRATCH - MLM_MAX_DIM / 2 ||
+	    hd->n_heads * hd->head_dim + 3 * MLM_ATT_CH > MLM_MAX_SCRATCH ||
 	    2 * hd->dim > MLM_MAX_SCRATCH) return -5;
+	ATT = S + hd->n_heads * hd->head_dim;
+	KS = (uint32_t *)ATT + MLM_ATT_CH;
+	VS = KS + MLM_ATT_CH;
+	ks_row = ~0u;
 	{
 		/* the FFN in one or two pieces (see mlm_step_ex) */
 		uint32_t np = (hd->hidden_dim + ENG_X_MAX - 1) / ENG_X_MAX;
@@ -759,6 +867,7 @@ int mlm_step_ex(mlm_ctx_t *m, uint32_t token, int logits)
 	int dim = hd->dim, hdim = hd->head_dim, nh = hd->n_heads, nkv = hd->n_kv_heads;
 	int qd = nh * hdim, kvd = nkv * hdim, hid = hd->hidden_dim;
 	if (m->pos >= m->ctx) return -1;
+	nw_off = ~0u;                       /* (NW is in S: whatever ran before may have used it) */
 
 	int eh = embed(m, token, H);
 	h_max_ok = 0;
@@ -1077,7 +1186,7 @@ static int tok_lookup(const tok_t *t, const uint8_t *s, uint32_t len)
 	return -1;
 }
 
-int mlm_encode(mlm_ctx_t *m, const char *text, uint32_t *out, int max)
+MLM_COLD int mlm_encode(mlm_ctx_t *m, const char *text, uint32_t *out, int max)
 {
 	tok_t t;
 	tok_open(m, &t);
@@ -1128,6 +1237,33 @@ int mlm_encode(mlm_ctx_t *m, const char *text, uint32_t *out, int max)
 		for (int i = bi + 1; i + 1 < n; i++) out[i] = out[i + 1];
 		n--;
 	}
+	return n;
+}
+
+/* longer text a word at a time, as Qwen's pre-tokenizer splits it (a
+ * space goes with the word after it; runs of spaces but the last, and
+ * runs of newlines, alone; at most 40 bytes a piece), so the merging
+ * stays short; stops before a word that would not fit (*rest: where) */
+MLM_COLD int mlm_encode_words(mlm_ctx_t *m, const char *p, uint32_t *out, int max, const char **rest)
+{
+	static char w[44];
+	int n = 0;
+	while (*p) {
+		int k = 0;
+		if (*p == '\n') while (p[k] == '\n' && k < 40) k++;
+		else if (*p == ' ' && p[1] == ' ') { while (p[k] == ' ' && p[k + 1] == ' ' && k < 40) k++; }
+		else {
+			if (*p == ' ') k++;
+			while (p[k] && p[k] != ' ' && p[k] != '\n' && k < 40) k++;
+			while (k > 1 && ((uint8_t)p[k] & 0xc0) == 0x80) k--;   /* (not inside a character) */
+		}
+		for (int i = 0; i < k; i++) w[i] = p[i];
+		w[k] = 0;
+		if (n + k > max) break;                 /* (a piece is at most a token a byte) */
+		n += mlm_encode(m, w, out + n, max - n);
+		p += k;
+	}
+	if (rest) *rest = p;
 	return n;
 }
 

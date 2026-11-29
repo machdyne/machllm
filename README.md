@@ -62,14 +62,17 @@ CPU runs at 54 MHz, the screen shows Chinese, Japanese, Korean,
 Cyrillic, Greek, mathematics and emoji from a glyph cache, the model's
 vocabulary is cut to what the screen shows, and the question is read
 while it is typed. A token is now
-mostly the engine streaming the weights (80%).
+mostly the engine streaming the weights (80%). A system prompt
+(`/sys/machllm/sp.txt`, or `:sp` on the console, saved to the card) is
+read once in the background and kept for every new conversation.
 
 Known limits:
 
-- Context of 512 positions per conversation (`:reset` starts over);
+- Context of 2,048 positions per conversation (`:reset` starts over);
   answers stop at the model's end token or after `:n` tokens (256).
 - Attention grows with the context (it reads the whole KV cache, once
-  per query head).
+  per query head): about 1.8 tokens/s at position 512, 1.2 at 1,024,
+  0.8 at 2,048 (`docs/architecture.md`).
 - Prompts cost one weight pass per token (no batched prefill); type-ahead
   hides most of it while the question is typed.
 - The firmware does not yet refuse a model image with 4- or 8-bit
@@ -77,7 +80,7 @@ Known limits:
 - Sergei ML2 and Mozart ML2 (`make BOARD=mozart_ml2`: a 1-bit microSD
   bus there, so loading is slower; this build not yet tried on a
   board). At 90 MHz only some placement seeds meet timing (the
-  Makefile's default, 3, does on both).
+  Makefile's defaults do: 2 on Sergei ML2, 3 on Mozart ML2).
 
 ## Quick start
 
@@ -86,7 +89,7 @@ git clone --recursive <this repository>
 make ref                                        # the PC reference engine
 python3 tools/mlm_convert.py gguf Bonsai-1.7B-Q1_0.gguf build/models/bonsai.mlm   # 244 MB
 ./ref/mlm_run build/models/bonsai.mlm -i "The capital of France is" -n 16 -t 0
-tools/mkcard.sh /media/you/CARD build/models/bonsai.mlm     # FAT32 -> BONSAI.MLM
+tools/mkcard.sh /media/you/CARD build/models/bonsai.mlm     # FAT32 -> /sys/machllm/bonsai.mlm
 openFPGALoader -c dirtyJtag build/sergei_ml2_mem90/machllm.bit
 ```
 

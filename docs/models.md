@@ -31,7 +31,7 @@ wrong on the board, it is a hardware problem.
 |---|---|
 | layout | dim 2048, FFN 6144, 28 layers, 16 query / 8 KV heads of 128, QK-norm, tied head, vocabulary 151,669 |
 | vocabulary in the image | 139,719 of 151,669 tokens (below) |
-| image | 244 MB (weights ~240 MB read per token, the glyph table 1.9 MB) + caches for 512 positions |
+| image | 244 MB (weights ~240 MB read per token, the glyph table 1.9 MB) + caches for 2,048 positions (120 MB) |
 | check | same top-5 next tokens as the float pass of the GGUF, logits within ~1% |
 | sampling (firmware default) | temperature 0.5, top-k 20, top-p 0.85, as PrismML recommends; `:temp 0` for greedy |
 
@@ -91,7 +91,7 @@ supported layout.
 
 The firmware checks the model's sizes when loading (dim <= 2048,
 heads <= 32, head_dim <= 256, the FFN in at most two pieces of 3,072,
-context <= 512); it does not yet refuse a 4- or 8-bit image, which then
+context <= 2048); it does not yet refuse a 4- or 8-bit image, which then
 loads and produces nonsense (the old `QWEN06ML.MLM`, for one).
 
 Larger 1-bit Bonsai models exist (4B, 8B), but the 4B one does not

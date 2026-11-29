@@ -38,6 +38,11 @@
  *   9  DBLOCKS   write arms the DAT engine: [15:0] blocks, [16] 4-bit
  *   10 DDONE     blocks received
  *   11 IDLE      write N: N clocks with CMD high (power-up: 74+)
+ *   12 MANUAL    the data lines by hand, for card writes (the CPU sends
+ *                a block and its CRC16s, then clocks the card's CRC
+ *                status and busy in): write [0] on (SCK from [1], the
+ *                engines' clock stopped), [2] drive DAT, [7:4] DAT3-0
+ *                out; read [3:0] DAT3-0 in (registered)
  */
 
 `default_nettype none
@@ -66,7 +71,9 @@ module mlm_sd #(
 	output reg sd_cmd_o,
 	output reg sd_cmd_oe,
 	input wire sd_cmd_i,
-	input wire [3:0] sd_dat_i
+	input wire [3:0] sd_dat_i,
+	output reg [3:0] sd_dat_o,
+	output reg sd_dat_oe
 );
 
 	// ---------------------------------------------------------------
@@ -85,6 +92,7 @@ module mlm_sd #(
 	reg cmd_busy, cmd_tmo, cmd_crc;
 	reg dat_busy, dat_crc, dat_tmo;
 	reg cmd_go, dat_go, idle_go;
+	reg man_en, man_sck;
 
 	wire q_nonempty;
 
@@ -95,6 +103,10 @@ module mlm_sd #(
 		idle_go <= 1'b0;
 		if (rst) begin
 			r_div <= 8'd59;
+			man_en <= 1'b0;
+			man_sck <= 1'b0;
+			sd_dat_oe <= 1'b0;
+			sd_dat_o <= 4'hf;
 		end else if (bus_req && !bus_ack) begin
 			bus_ack <= 1'b1;
 			bus_rdat <= 32'd0;
@@ -112,6 +124,10 @@ module mlm_sd #(
 			4'd9: if (bus_we) begin r_dblocks <= bus_wdat[15:0]; r_wide <= bus_wdat[16]; dat_go <= 1'b1; end
 			4'd10: bus_rdat <= {16'd0, r_ddone};
 			4'd11: if (bus_we) begin r_idle <= bus_wdat[15:0]; idle_go <= 1'b1; end
+			4'd12: if (bus_we) begin
+				man_en <= bus_wdat[0]; man_sck <= bus_wdat[1];
+				sd_dat_oe <= bus_wdat[2]; sd_dat_o <= bus_wdat[7:4];
+			end else bus_rdat <= {28'd0, din_q};
 			default: ;
 			endcase
 		end
@@ -135,6 +151,9 @@ module mlm_sd #(
 		fall <= 1'b0;
 		if (rst) begin
 			sd_sck <= 1'b0;
+			divc <= 8'd0;
+		end else if (man_en) begin
+			sd_sck <= man_sck;
 			divc <= 8'd0;
 		end else if (divc != 8'd0) begin
 			divc <= divc - 8'd1;

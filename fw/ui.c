@@ -350,12 +350,15 @@ void ui_input(const char *b, int n, int typing)
 	int r = bar_top + (n / IN_W - first), c = 3 + n % IN_W;
 	cell(r, c, CURSOR, C_ACC);
 }
-void ui_progress(int i, int n)
+void ui_progress(int i, int n) { ui_progress_of("Reading your question", i, n); }
+void ui_progress_of(const char *what, int i, int n)
 {
 	if (!ui_on || n <= 0) return;
-	char s[48];
-	const char *t = "Reading your question  [";
+	char s[64];
+	const char *t = what;
 	int k = 0;
+	while (*t && k < 36) s[k++] = *t++;
+	t = "  [";
 	while (*t) s[k++] = *t++;
 	int f = i * 20 / n;
 	for (int j = 0; j < 20; j++) s[k++] = j < f ? '#' : '.';

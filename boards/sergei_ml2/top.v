@@ -38,12 +38,12 @@ module top (
 
 	output wire SD_SCK,
 	inout wire SD_MOSI,              // CMD
-	input wire SD_MISO,              // DAT0
+	inout wire SD_MISO,              // DAT0
 `ifndef SD_1BIT
-	input wire SD_D1,                // (Sergei only: Mozart's card has a 1-bit bus)
-	input wire SD_D2,
+	inout wire SD_D1,                // (Sergei only: Mozart's card has a 1-bit bus)
+	inout wire SD_D2,
 `endif
-	input wire SD_SS,                // DAT3 (only read: never driven)
+	inout wire SD_SS,                // DAT3 (driven only for a 4-bit card write)
 
 	output wire [15:0] ddr3_a,
 	output wire [2:0] ddr3_ba,
@@ -112,6 +112,17 @@ module top (
 
 	wire cmd_o, cmd_oe;
 	assign SD_MOSI = cmd_oe ? cmd_o : 1'bz;
+	// the data lines: driven only while the firmware writes a block
+	wire [3:0] dat_o;
+	wire dat_oe;
+	assign SD_MISO = dat_oe ? dat_o[0] : 1'bz;
+`ifndef SD_1BIT
+	assign SD_D1 = dat_oe ? dat_o[1] : 1'bz;
+	assign SD_D2 = dat_oe ? dat_o[2] : 1'bz;
+	assign SD_SS = dat_oe ? dat_o[3] : 1'bz;
+`else
+	assign SD_SS = 1'bz;
+`endif
 
 	wire reconfig;
 	BB programn_bb (.I(1'b0), .T(~reconfig), .O(), .B(PROGRAMN));
@@ -131,6 +142,7 @@ module top (
 `else
 		.sd_dat_i({SD_SS, SD_D2, SD_D1, SD_MISO}),
 `endif
+		.sd_dat_o(dat_o), .sd_dat_oe(dat_oe),
 		.led(LED_B),
 		.reconfig(reconfig),
 		.pclk(pclk), .bclk(bclk), .clk12(clk12),

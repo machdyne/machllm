@@ -28,7 +28,12 @@ extern "C" {
 #define MLM_MAX_HEADS   32
 #endif
 #ifndef MLM_MAX_CTX
-#define MLM_MAX_CTX     512
+#define MLM_MAX_CTX     2048
+#endif
+/* attention's per-position arrays (scores, K and V scales) hold this
+ * many positions; a longer context is attended in pieces */
+#ifndef MLM_ATT_CH
+#define MLM_ATT_CH      640
 #endif
 #define MLM_TOPK        20
 
@@ -60,6 +65,10 @@ typedef struct {
 
 /* 0 on success; sets up the caches after the image in memory. */
 int mlm_init(mlm_ctx_t *m, uint32_t ctx);
+/* positions attended in one piece (<= MLM_ATT_CH, a multiple of 128
+ * and at least 256; beyond them, pieces of its largest multiple of 256:
+ * 512 by default). Smaller only for tests of the long-context path */
+extern uint32_t mlm_att_ch;
 /* Back to position pos (< m->pos): the tokens from there on are
  * forgotten, and the steps that follow give exactly what they would
  * have given had those tokens never been read. */
@@ -107,6 +116,9 @@ uint32_t mlm_sample(mlm_ctx_t *m);
 
 /* Tokenizer. Returns the number of tokens written (<= max). */
 int mlm_encode(mlm_ctx_t *m, const char *text, uint32_t *out, int max);
+/* the same for longer text, a word at a time (stops before a word that
+ * does not fit; *rest, if rest: where it stopped) */
+int mlm_encode_words(mlm_ctx_t *m, const char *text, uint32_t *out, int max, const char **rest);
 
 /* Thinking mode: Bonsai 1.7B closes an opened <think> at once by itself;
  * these first words of the reasoning get it to reason (fw/main.c,

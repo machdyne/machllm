@@ -90,9 +90,10 @@ static void uart_step()
 static void sd_pins()
 {
 	int cmd_host = top->sd_cmd_oe ? top->sd_cmd_o : 1;
-	card.step(top->sd_sck, cmd_host);
+	int dat_host = top->sd_dat_oe ? top->sd_dat_o : 0xf;
+	card.step(top->sd_sck, cmd_host, dat_host);
 	top->sd_cmd_i = top->sd_cmd_oe ? top->sd_cmd_o : card.cmd_out;
-	top->sd_dat_i = card.dat_out;
+	top->sd_dat_i = top->sd_dat_oe ? top->sd_dat_o : card.dat_out;
 }
 
 #ifndef TB_TWO_CLK
@@ -168,8 +169,13 @@ int main(int argc, char **argv)
 				for (auto &c : typed) if (c == '~') c = 8;
 			}
 		} else if (phase == 4 && out.size() > mark + 4 && out.compare(out.size() - 2, 2, "> ") == 0) {
-			fprintf(stderr, "\n[tb_soc: done after %llu cycles, %llu card blocks]\n",
-			        (unsigned long long)cycles, (unsigned long long)card.blocks);
+			fprintf(stderr, "\n[tb_soc: done after %llu cycles, %llu card blocks, %llu written]\n",
+			        (unsigned long long)cycles, (unsigned long long)card.blocks, (unsigned long long)card.wblocks);
+			/* TB_CARD_OUT=path: the card as the firmware left it */
+			if (getenv("TB_CARD_OUT")) {
+				FILE *f = fopen(getenv("TB_CARD_OUT"), "wb");
+				if (f) { fwrite(card.img.data(), 1, card.img.size(), f); fclose(f); }
+			}
 #ifdef TB_UI
 			{	/* the screen's cells: one line a row, the colour digit before each
 				 * character ('#': a glyph-cache slot) */

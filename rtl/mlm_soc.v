@@ -82,6 +82,8 @@ module mlm_soc #(
 	output wire sd_cmd_oe,
 	input wire sd_cmd_i,
 	input wire [3:0] sd_dat_i,
+	output wire [3:0] sd_dat_o,         // card writes (mlm_sd MANUAL)
+	output wire sd_dat_oe,
 
 	output reg led,
 	output reg reconfig,              // 1: pull PROGRAMN low (never out of reset)
@@ -598,7 +600,7 @@ module mlm_soc #(
 		.bus_ack(sd_ack), .bus_rdat(sd_rdat),
 		.wq_valid(s_wq_valid), .wq_ready(s_wq_ready), .wq_blk(s_wq_blk), .wq_data(s_wq_data),
 		.sd_sck(sd_sck), .sd_cmd_o(sd_cmd_o), .sd_cmd_oe(sd_cmd_oe), .sd_cmd_i(sd_cmd_i),
-		.sd_dat_i(sd_dat_i)
+		.sd_dat_i(sd_dat_i), .sd_dat_o(sd_dat_o), .sd_dat_oe(sd_dat_oe)
 	);
 
 	mlm_uart #(.DIV_RESET((SYS_MHZ * 1000000 + BAUD / 2) / BAUD)) uart (

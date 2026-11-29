@@ -20,6 +20,8 @@ module tb_sd_top (
 	output wire sd_cmd_oe,
 	input wire sd_cmd_i,
 	input wire [3:0] sd_dat_i,
+	output wire [3:0] sd_dat_o,
+	output wire sd_dat_oe,
 	output wire init_done
 );
 	wire wq_valid, wq_ready;
@@ -31,7 +33,7 @@ module tb_sd_top (
 		.bus_ack(bus_ack), .bus_rdat(bus_rdat),
 		.wq_valid(wq_valid), .wq_ready(wq_ready), .wq_blk(wq_blk), .wq_data(wq_data),
 		.sd_sck(sd_sck), .sd_cmd_o(sd_cmd_o), .sd_cmd_oe(sd_cmd_oe), .sd_cmd_i(sd_cmd_i),
-		.sd_dat_i(sd_dat_i)
+		.sd_dat_i(sd_dat_i), .sd_dat_o(sd_dat_o), .sd_dat_oe(sd_dat_oe)
 	);
 	wire cs_n, ras_n, cas_n, we_n, wren, rden, rvalid;
 	wire [15:0] a, wmask;

@@ -11,12 +11,30 @@
 | `sim/ui` | `rtl/mlm_ui.v`: cells and glyph-cache tiles (π, ö, Ж, 中文, 日本語, 한국어, emoji) written through the CPU port, a whole frame run | the TMDS symbols decoded back to pixels (`out.ppm`), sync widths, the visible pixel count, read-back of cells and registers |
 | `sim/rdasm` | the DDR3 read assembly (`rtl/mem/mlm_ddr3_rdasm.v`) | against Zeitlos's, cycle by cycle |
 | `sim/mem` | engine + `rtl/mem/mlm_ddr3_ctrl.v` + `sim/mem/mlm_dram_model.v` (DRAM protocol and timing checker, storage in C++) | CPU path: 600 stores (words, halves, bytes through read-modify-write) and 1024 loads under the new address map; the whole model through the stream port; token ids equal `mlm_run`; again with stream gap 1 |
-| `sim/sd` | `rtl/sd/mlm_sd.v` + controller block writes + DRAM model; C++ SD card with a FAT32 image | `fw/common/sd.c` initialises the card (4-bit), mounts FAT32, lists, loads a 2.2 MB file; it must arrive intact |
-| `sim/soc` | `rtl/mlm_soc.v` (with the DMA unit and the RAM's second port) and zeitlos32ps running the real firmware (built with `-DSIM`: no DDR3 training, fast UART), DRAM model, SD card model, UART decoded in C++ | boots, tests (engine and GLU self-tests), loads TINY.MLM from the card, takes a typed prompt; the printed text must equal `mlm_run`'s. `TB_CMD2=:g` or `:o` runs the same with SwiGLU on the CPU or without overlap: the text must still be equal |
+| `sim/sd` | `rtl/sd/mlm_sd.v` + controller block writes + DRAM model; C++ SD card with a FAT32 image (writes too: CMD24, CRC16s checked, the status token and busy) | `fw/common/sd.c` initialises the card (4-bit), mounts FAT32, lists, loads a 2.2 MB file; it must arrive intact. `test-write`: `fat_write()` creates, grows (8 clusters), shrinks, empties and grows `sys/machllm/SP.TXT`, and rewrites a PC's file on FAT16 with 4 KB clusters; a 1-bit bus too (Mozart's firmware). After each the image must be clean in `fsck.fat -n` (`fsck_clean.sh`) and hold the file, its neighbour intact |
+| `sim/soc` | `rtl/mlm_soc.v` (with the DMA unit and the RAM's second port) and zeitlos32ps running the real firmware (built with `-DSIM`: no DDR3 training, fast UART), DRAM model, SD card model, UART decoded in C++ | boots, tests (engine and GLU self-tests), loads TINY.MLM from the card's `/sys/machllm`, takes a typed prompt; the printed text must equal `mlm_run`'s. `TB_CMD2=:g` or `:o` runs the same with SwiGLU on the CPU or without overlap: the text must still be equal |
 
 In simulation the SOC also stops if the engine and the DMA unit ever
 want the RAM's second port or the memory stream at the same time (the
 firmware never lets them).
+
+The system prompt and the long context (the boards' clocks and
+firmware, a one-layer Bonsai with the real shapes, `b1l.mlm`, on the
+card; each answer must be `mlm_run -sys`'s, `compare_chat.py`):
+
+| | |
+|---|---|
+| `make -C sim/soc test-sp` | `/sys/machllm/sp.txt` (CRLF line end) read at boot, into the cache before the question (6 min) |
+| `make -C sim/soc test-spw` | `:sp TEXT` with `\n`: the answer as `mlm_run -sys`; the card afterwards (`TB_CARD_OUT`) clean in `fsck.fat -n` and holding the text (6 min) |
+| `make -C sim/soc test-mid` | a 95-word system prompt: the question at positions 577-631, in one piece past 512 (35 min) |
+| `make -C sim/soc test-long` | a 743-token system prompt (`tools/sp_long.py`): the question at positions 755-812, attention in pieces of 512 (45 min) |
+
+On the PC, `ref/mlm_run -ach 256` attends up to 256 positions in one
+piece and beyond in pieces of 256 (the long path at short contexts):
+b1l over 1,100 positions gives the same tokens and logits with 256, 384
+and 640 as one piece (`-DMLM_ATT_CH=2048`). The PC reference stops if
+an engine run's address or stride is not 16-byte aligned (the engine
+would read the wrong bytes).
 
 `make -C sim/soc test-2c` is the same with two clock domains (CPU 50 MHz,
 memory side 75 MHz, as `make MEM_MHZ=75`); `make -C sim/soc test-board`
@@ -45,8 +63,10 @@ with gaps, 0.02 s with the pauses; the same 12 tokens each time.) `:v`
 also prints the stack's high-water mark.
 
 The stack is what the 96 KB block RAM leaves after code and variables:
-about 2.4 KB in the board firmware (profiler off, the console's code
-compiled for size), more in the simulation builds. Bonsai with typing
+about 4.8 KB in the board firmware (profiler off, the console's, SD
+and cold model code compiled for size; the norm weights, attention's
+arrays, the input line and the self-test's expectations out of the
+block RAM's variables), more in the simulation builds. Bonsai with typing
 during read-ahead peaks at 984 bytes in `make -C sim/soc test-board`'s
 firmware (`TB_CMD2=":v"`) and 1,060 on the board. If it ever comes within 256 bytes of the
 variables, the prompt says so.

@@ -60,9 +60,48 @@ answers (~20 CPU cycles across the crossing).
 | packing vectors into the engine's input (MX format), results into the RAM | engine (packer, copy-out) |
 | RMSNorm, QK-norm, RoPE, residual adds, KV-cache quantisation, softmax | vector unit ([vu.md](vu.md)) |
 | main memory <-> RAM: scales, norm weights, KV-cache writes | DMA unit |
+| card writes (the system prompt): the data lines by hand | CPU through the SD host's MANUAL register |
 | sequencing, scalar maths (reciprocals, square roots), top-k and sampling | CPU (`fw/common/mlm_model.c`) |
 | tokenizer, chat template, console | CPU |
 | loading the model | SD host, straight into DDR3 |
+
+## Attention and the context
+
+A conversation holds up to 2,048 positions (the image's RoPE table and
+the firmware's limit; `:ctx`). The KV cache is 8-bit in main memory
+(Bonsai: ~59 KB a position, 120 MB for 2,048). Each query head's scores
+come from one engine run over all positions into an output bank (up to
+4,096 rows), then the vector unit turns them into softmax weights with
+the V scales folded in, and a second run multiplies V^T by them.
+
+The CPU's RAM holds the scores and the K and V scales for 640 positions
+(in the scratch area after q: k and v are in the cache by then, and the
+norm weights are not needed). Up to 640 positions are attended in one
+piece, heads overlapped with the engine; beyond that in pieces of 512
+(`attend_long` in `fw/common/mlm_model.c`; a multiple of 256, so that
+each piece of a V row starts on a 16-byte boundary as the engine
+streams it): head by head, the largest score over all pieces first,
+then per piece the weights and a V run, the pieces' results added with
+their exponents aligned. On the PC the pieces give the same tokens and
+logits as one piece over 1,100 positions (`ref/mlm_run -ach`, and a
+build with one piece of 2,048; the PC reference stops on an engine run
+that is not 16-byte aligned); the whole-SOC simulation matches the PC at
+631 (one piece) and 812 (pieces).
+
+Time grows with the position: the engine reads each position's K and V
+rows once per query head (two per KV head for Bonsai), and the vector
+unit and the CPU touch each score a few times. Measured on the SOC
+simulation (one Bonsai layer, the boards' clocks; 54 MHz CPU cycles a
+position and layer): 380 in one piece, 680 in pieces (no overlap with
+the engine, the scores scaled twice, the scales read per query head).
+For the whole model:
+
+| position | a token | tokens/s |
+|---|---|---|
+| near the start | 0.47 s | 2.2 |
+| 512 | 0.57 s | 1.8 |
+| 1,024 | 0.83 s | 1.2 |
+| 2,048 | 1.19 s | 0.8 |
 
 ## Resources (Sergei ML2, LFE5U-45F)
 
@@ -75,12 +114,12 @@ answers (~20 CPU cycles across the crossing).
 | block RAM (DP16KD) | 106 | 108 | 98% |
 | multipliers (MULT18X18D) | 40 | 72 | 55% |
 
-Timing (seed 3):
+Timing (Sergei ML2 seed 2, Mozart ML2 seed 3):
 
 | | memory side (90.0 needed) | CPU (54.0) | pixel clock (25.2) |
 |---|---|---|---|
-| Sergei ML2 | 94.1 MHz | 56.0 | 56.1 |
-| Mozart ML2 | 94.0 MHz | 55.5 | 60.2 |
+| Sergei ML2 | 94.1 MHz | 55.3 | 58.1 |
+| Mozart ML2 | 93.7 MHz | 56.2 | 71.1 |
 
 The CPU's two slowest paths are structural: a load from the main RAM
 into the CPU's late result, and the vector unit's writes into it, both

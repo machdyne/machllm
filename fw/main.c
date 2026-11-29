@@ -92,6 +92,7 @@ static void ed_poll(void)
 	}
 }
 static void prefill(void);
+static void sp_encode(void);
 static int chat_prompt(const char *line, uint32_t *t, int max);
 static uint32_t stack_free(void);
 static uint32_t stack_size(void);
@@ -574,7 +575,7 @@ COLD static void bwtest(uint32_t mb)
 
 /* engine vs the specification computed by the CPU (through the CPU's
  * own path to DDR3), on rows of the loaded model's tensors */
-static int64_t st_want[64];
+#define st_want ((int64_t *)(plat_mem() + FW_TOKS + 0x31000))   /* [64] (main memory) */
 
 static void put_s64(int64_t v)
 {
@@ -759,6 +760,8 @@ COLD static int selftest(void)
 /* ---------------------------------------------------------------- */
 /* models on the card                                               */
 
+#define FW_DIR    "SYS/MACHLLM"          /* the card's directory for machllm's files */
+#define FW_DIR_LC "sys/machllm"
 #define MAX_MODELS 16
 static struct { char name[13]; uint32_t clus, size; } models[MAX_MODELS];
 static int n_models;
@@ -770,9 +773,14 @@ static int is_mlm(const char *n)
 	int l = 0; while (n[l]) l++;
 	return l > 4 && n[l - 4] == '.' && n[l - 3] == 'M' && n[l - 2] == 'L' && n[l - 1] == 'M';
 }
+/* the system prompt's file, if the directory has one; the directory */
+static uint32_t sp_clus, sp_size, fw_dclus;
 static int list_cb(void *ctx, const char *n, uint32_t c, uint32_t sz)
 {
 	(void)ctx;
+	if (n[0] == 'S' && n[1] == 'P' && n[2] == '.' && n[3] == 'T' && n[4] == 'X' && n[5] == 'T' && !n[6]) {
+		sp_clus = c; sp_size = sz;
+	}
 	if (is_mlm(n) && n_models < MAX_MODELS) {
 		int i = 0;
 		while (n[i] && i < 12) { models[n_models].name[i] = n[i]; i++; }
@@ -795,7 +803,7 @@ static void model_glyphs(void)
 	if (!h->glyph_off || (uint64_t)h->glyph_off + 4 + 8ull * n > h->file_size) n = 0;
 	ui_glyphs(n ? plat_mem() + h->glyph_off : 0, n, plat_mem() + FW_SCRATCH);
 }
-static uint32_t ctx_len = 512;
+static uint32_t ctx_len = 2048;
 static uint32_t sd_div = SD_FAST_DIV;   /* :sdclk N: SCK = SYS_MHZ / SD_PERIOD(N) */
 
 /* loading progress, on one line: MB so far, of MB, percent */
@@ -848,6 +856,8 @@ COLD static int load_model(int k)
 	puts_(", vocab "); put_dec(h->vocab); puts_(", context "); put_dec(M.ctx); puts_("\n");
 	selftest();
 	model_glyphs();
+	model_ok = 1;                       /* (sp_encode asks) */
+	sp_encode();
 	return 1;
 }
 
@@ -922,6 +932,102 @@ static void toggle_think(void)
 #define pf_end ((uint16_t *)(plat_mem() + FW_TOKS + 8192))
 static int pf_n, pf_done, pf_pre;
 static uint32_t pf_base;
+/* The system prompt: /sys/machllm/sp.txt (its text in main memory,
+ * SP_TEXT), in the template's system turn at the start of every
+ * conversation. Read into the cache in the background (prefill(), while
+ * the line editor waits for keys), once: a new conversation goes back to
+ * its end (conv_reset), so only a new model, :ctx or :sp reads it again. */
+#define SP_TEXT_OFF (FW_TOKS + 0x10000)
+#define SP_TEXT ((char *)(plat_mem() + SP_TEXT_OFF))
+#define SP_TEXT_MAX 8192
+#define SP_TOK ((uint32_t *)(plat_mem() + FW_TOKS + 0x20000))
+#define SP_MAX 1024                     /* tokens, and at most half the context */
+static uint32_t sp_len;                 /* its text's bytes (0: none) */
+static int sp_n, sp_done;               /* its tokens; how many are in the cache (positions 0 on) */
+static int qwen_ok(void) { return model_ok && (M.hdr->flags & MLM_F_CHAT_QWEN); }
+
+/* the text as the screen and the tokenizer want it: no CR, tabs as
+ * spaces, no other control characters, no trailing white space */
+static void sp_clean(void)
+{
+	char *t = SP_TEXT;
+	uint32_t o = 0;
+	for (uint32_t i = 0; i < sp_len; i++) {
+		char c = t[i];
+		if (c == '\t') c = ' ';
+		if ((uint8_t)c < 32 && c != '\n') continue;
+		t[o++] = c;
+	}
+	while (o && (t[o - 1] == ' ' || t[o - 1] == '\n')) o--;
+	t[o] = 0;
+	sp_len = o;
+}
+
+/* its tokens, in the template's system turn */
+static void sp_encode(void)
+{
+	sp_n = sp_done = 0;
+	if (!qwen_ok() || !sp_len) return;
+	const mlm_header_t *h = M.hdr;
+	uint32_t *t = SP_TOK;
+	int max = SP_MAX;
+	if ((uint32_t)max > M.ctx / 2) max = (int)(M.ctx / 2);
+	int n = 0, cut = 0;
+	t[n++] = h->im_start_id;
+	n += mlm_encode(&M, "system\n", t + n, 8);
+	const char *rest;
+	n += mlm_encode_words(&M, SP_TEXT, t + n, max - 3 - n, &rest);
+	cut = *rest != 0;
+	t[n++] = h->im_end_id;
+	n += mlm_encode(&M, "\n", t + n, 2);
+	sp_n = n;
+	puts_("system prompt: "); put_dec(sp_len); puts_(" bytes, "); put_dec((uint32_t)n); puts_(" tokens");
+	if (cut) { puts_(" (cut: at most "); put_dec((uint32_t)max); puts_(" tokens)"); }
+	puts_("\n");
+}
+
+/* /sys/machllm/sp.txt from the card (none: no system prompt) */
+static void sp_load(void)
+{
+	sp_len = 0;
+	if (!sp_size) return;
+	uint32_t len = sp_size < SP_TEXT_MAX - 1 ? sp_size : SP_TEXT_MAX - 1;
+	if (fat_load(&fat, sp_clus, len, SP_TEXT_OFF, 0) < 0) { puts_("sp.txt: read error\n"); return; }
+	sp_len = len;
+	sp_clean();
+}
+
+/* the text to the card, as /sys/machllm/sp.txt (with a last newline) */
+static void sp_save(void)
+{
+	if (!fw_dclus) { puts_("(not saved: no /" FW_DIR_LC "/ on a card)\n"); return; }
+	if (sp_len) SP_TEXT[sp_len] = '\n';
+	int rc = fat_write(&fat, fw_dclus, "SP.TXT", SP_TEXT_OFF, sp_len ? sp_len + 1 : 0);
+	SP_TEXT[sp_len] = 0;
+	if (rc) { puts_("sp.txt: not saved, card error "); put_dec((uint32_t)-rc); puts_("\n"); }
+	else { puts_("saved to /" FW_DIR_LC "/sp.txt\n"); sp_size = sp_len ? sp_len + 1 : 0; }
+}
+
+/* one of its tokens into the cache, if any are left; 1 if it did one */
+static int sp_step(void)
+{
+	if (sp_done >= sp_n || M.pos != (uint32_t)sp_done) return 0;
+	BBOX->busy = 2; BBOX->pos = M.pos; BBOX->gen = 0; BBOX->ticks = 0;
+	mlm_step_ex(&M, SP_TOK[sp_done], 0);
+	BBOX->busy = 0;
+	sp_done++;
+	return 1;
+}
+
+/* a new conversation: back to the end of the system prompt (or to the
+ * start, and the system prompt read again) */
+static void conv_reset(void)
+{
+	if (!model_ok) return;
+	if (sp_n && sp_done == sp_n && M.pos >= (uint32_t)sp_n) mlm_rewind(&M, (uint32_t)sp_n);
+	else { mlm_init(&M, ctx_len); sp_done = 0; }
+}
+
 /* a pause in typing: the whole line as if Enter came now, the template's
  * end too, all but its last token (pf_spec: where that starts, -1 none;
  * it holds while the text and the thinking switch stay as they were) */
@@ -933,7 +1039,10 @@ static int typeahead = 1;               /* :a */
 static void prefill(void)
 {
 	const mlm_header_t *h = M.hdr;
-	if (!model_ok || !typeahead || !(h->flags & MLM_F_CHAT_QWEN)) return;
+	if (!qwen_ok()) return;
+	if (sp_step()) return;                 /* the system prompt before anything typed */
+	if (sp_done < sp_n) return;
+	if (!typeahead) return;
 	if (!pf_n && !ed.n) return;            /* nothing before the first key */
 	if (!pf_n) {
 		pf_base = M.pos;
@@ -1062,7 +1171,7 @@ COLD static void generate(const char *line)
 	const mlm_header_t *h = M.hdr;
 	int qwen = (h->flags & MLM_F_CHAT_QWEN) != 0;
 	/* a new conversation starts in the core vocabulary */
-	if ((pf_done ? pf_base : M.pos) == 0) ext_on = 0;
+	if ((pf_done ? pf_base : M.pos) <= (uint32_t)sp_n) ext_on = 0;
 	if (ext_need(line)) ext_on = 1;
 	M.head_rows = (vocab_all || ext_on) ? 0 : h->vocab_core;
 	int n = 0, skip = 0;
@@ -1080,8 +1189,21 @@ COLD static void generate(const char *line)
 		uint32_t room = 32 + (think ? think_budget : 0);
 		if (M.pos - (uint32_t)skip + n + room > M.ctx) {
 			puts_("[context full: starting over]\n");
-			mlm_init(&M, ctx_len);
+			conv_reset();
 			skip = 0;
+		}
+		/* the system prompt, if it is not all in yet */
+		if (sp_done < sp_n) {
+			puts_("(reading the system prompt: "); put_dec((uint32_t)(sp_n - sp_done)); puts_(" tokens) ");
+			watch_esc = 1; esc_seen = 0;
+			while (sp_done < sp_n && !esc_seen) {
+				sp_step();
+				plat_putc('.');
+				ui_progress_of("Reading the system prompt", sp_done, sp_n);
+			}
+			watch_esc = 0;
+			puts_("\n");
+			if (esc_seen) { puts_("[stopped]\n"); if (model_ok) ui_ready(); return; }
 		}
 	}
 	if (!n) return;
@@ -1200,8 +1322,10 @@ static uint32_t atou(const char *s) { uint32_t v = 0; while (*s >= '0' && *s <= 
 
 static void help(void)
 {
-	puts_(":models  :load N  :ctx N  :temp T (x100, 0 = greedy)  :n N (max new tokens)\n"
-	      ":reset (forget the conversation)  :bw (bandwidth)  :gap N (DDR3 fallback)  :v (timing per token)\n:s (engine self-test)  :sd (card again, after re-inserting it)  :rd N (dump card sector N)  :sdclk N (SD clock = CPU/(2(N+1)); +128: CPU/(2N+1))  :w N (wrap at N columns, 0 = off)\n:o / :g / :u / :k / :a (engine overlap / GLU unit / vector unit / read line / type-ahead on-off, for debugging)  :vocab all|auto (the output head: every token, or the core until a question needs more)  :quit (back to machboot)  :think [N] (reasoning before answering, N tokens at most)  :help\n");
+	puts_(":models  :load N  :ctx N  :sp [TEXT|-] (the system prompt: show, set and save to the card, \\n a new line; - none)\n"
+	      ":temp T (x100, 0 = greedy)  :n N (max new tokens)  :reset (forget the conversation)  :bw (bandwidth)  :gap N (DDR3 fallback)  :v (timing per token)\n"
+	      ":s (engine self-test)  :sd (card again, after re-inserting it)  :rd N (dump card sector N)  :sdclk N (SD clock = CPU/(2(N+1)); +128: CPU/(2N+1))  :w N (wrap at N columns, 0 = off)\n"
+	      ":o / :g / :u / :k / :a (engine overlap / GLU unit / vector unit / read line / type-ahead on-off, for debugging)  :vocab all|auto (the output head: every token, or the core until a question needs more)  :quit (back to machboot)  :think [N] (reasoning before answering, N tokens at most)  :help\n");
 }
 
 /* sector n of the card: the read's result and its first 64 bytes plus
@@ -1226,6 +1350,8 @@ COLD static void dump_sector(uint32_t lba)
 COLD static void card_setup(void)
 {
 	n_models = 0;
+	sp_clus = sp_size = 0;
+	fw_dclus = 0;
 	int rc = sd_init(&sd, sd_div);
 	if (rc) {
 		puts_("sd card: error "); put_dec((uint32_t)-rc); puts_("\n");
@@ -1237,14 +1363,21 @@ COLD static void card_setup(void)
 	}
 	puts_("sd card: ok, "); puts_(sd.ccs ? "SDHC" : "SDSC"); puts_(sd.wide ? ", 4-bit, " : ", 1-bit, ");
 	put_dec(SYS_MHZ / SD_PERIOD(sd_div)); puts_(" MHz\n");
-	/* the first FAT partition with models on it (a card can carry
-	 * machboot's partition first) */
-	int part;
+	/* the first FAT partition with models in /sys/machllm (a card can
+	 * carry machboot's partition first) */
+	int part, dirs = 0, in_root = 0;
 	for (part = 0; part < 4; part++) {
 		rc = fat_mount(&fat, &sd, 0x1ff00000, part);
 		if (rc) break;
-		fat_list(&fat, list_cb, 0);
+		uint32_t d = fat_dir(&fat, FW_DIR);
+		if (d) { dirs++; fat_list_dir(&fat, d, list_cb, 0); }
+		fw_dclus = d;
 		if (n_models) break;
+		sp_clus = sp_size = 0;
+		fat_list(&fat, list_cb, 0);         /* (only to say where they belong) */
+		in_root += n_models;
+		n_models = 0;
+		sp_clus = sp_size = 0;
 	}
 	if (!n_models) {
 		if (part == 0) {
@@ -1256,14 +1389,19 @@ COLD static void card_setup(void)
 			puts_("\n");
 			dump_sector(0);
 		}
-		else { puts_("no .MLM files in the root of any FAT partition ("); put_dec((uint32_t)part); puts_(" looked at)\n"); }
+		else {
+			puts_(dirs ? "no .mlm files in /" FW_DIR_LC "/ (" : "no /" FW_DIR_LC "/ directory on any FAT partition (");
+			put_dec((uint32_t)part); puts_(" looked at)\n");
+			if (in_root) puts_("  (the card's root has a model: models go in /" FW_DIR_LC "/, e.g. /" FW_DIR_LC "/bonsai.mlm)\n");
+		}
 		return;
 	}
-	puts_("models on FAT partition "); put_dec((uint32_t)part + 1); puts_(":\n");
+	puts_("models in /" FW_DIR_LC "/ on FAT partition "); put_dec((uint32_t)part + 1); puts_(":\n");
 	for (int i = 0; i < n_models; i++) {
 		puts_(" "); put_dec((uint32_t)i); puts_(": "); puts_(models[i].name);
 		puts_(" "); put_dec(models[i].size >> 20); puts_(" MB\n");
 	}
+	sp_load();
 	if (n_models) model_ok = load_model(0);
 }
 
@@ -1305,7 +1443,7 @@ static uint32_t stack_size(void) { return (uint32_t)((uint8_t *)_stack_top - (ui
 
 COLD int main(void)
 {
-	static char line[512];
+	char *line = (char *)(plat_mem() + FW_LINE);   /* (main memory: the RAM is short) */
 	stack_paint();
 	LED = 1;
 #ifdef SIM
@@ -1342,7 +1480,7 @@ COLD int main(void)
 		 * simulation's backdoor) */
 		puts_("using the model image already in memory\n");
 		model_ok = mlm_init(&M, ctx_len) == 0;
-		if (model_ok) { selftest(); model_glyphs(); }
+		if (model_ok) { selftest(); model_glyphs(); sp_encode(); }
 	}
 	M.temp_q8 = 128;                    /* Bonsai's recommended sampling: */
 	M.topp_q16 = 55706;                 /* temperature 0.5, top-p 0.85, top-k 20 */
@@ -1352,14 +1490,14 @@ COLD int main(void)
 	M.rng = (uint32_t)cycles() | 1;
 	help();
 	if (model_ok) ui_ready();
-	else ui_status("No model found: please put BONSAI.MLM on the SD card and restart");
+	else ui_status("No model found: please put the model in /sys/machllm/bonsai.mlm on the SD card and restart");
 	for (;;) {
 		if (stack_free() < 256) {
 			puts_("[warning: the stack came within "); put_dec(stack_free());
 			puts_(" bytes of the variables below it]\n");
 		}
 		puts_(model_ok ? "> " : "(no model) > ");
-		int rl = readline(line, sizeof(line));
+		int rl = readline(line, 512);
 		/* anything but a question: what was read ahead goes */
 		if ((rl < 0 || line[0] == ':' || !line[0]) && pf_done) mlm_rewind(&M, pf_base);
 		if (rl < 0 || line[0] == ':' || !line[0]) pf_reset();
@@ -1370,12 +1508,12 @@ COLD int main(void)
 			while ((c = ui_key()) < 0) ;
 			if (c == '\n') to_machboot();
 			if (model_ok) ui_ready();
-			else ui_status("No model found: please put BONSAI.MLM on the SD card and restart");
+			else ui_status("No model found: please put the model in /sys/machllm/bonsai.mlm on the SD card and restart");
 			continue;
 		}
 		if (rl < 0) {
 			/* F1: a new conversation */
-			if (model_ok) mlm_init(&M, ctx_len);
+			conv_reset();
 			puts_("(new conversation)\n");
 			ui_clear();
 			ui_ready();
@@ -1392,13 +1530,13 @@ COLD int main(void)
 				if (k < (uint32_t)n_models) model_ok = load_model((int)k);
 			} else if (line[1] == 'c') {
 				ctx_len = atou(a);
-				if (model_ok) { mlm_init(&M, ctx_len); puts_("context "); put_dec(M.ctx); puts_("\n"); }
+				if (model_ok) { mlm_init(&M, ctx_len); puts_("context "); put_dec(M.ctx); puts_("\n"); sp_encode(); }
 			} else if (line[1] == 't' && line[2] != 'h') {
 				M.temp_q8 = atou(a) * 256 / 100;
 			} else if (line[1] == 'n') {
 				max_new = atou(a);
 			} else if (line[1] == 'r' && line[2] != 'd') {
-				if (model_ok) mlm_init(&M, ctx_len);
+				conv_reset();
 			} else if (line[1] == 't' && line[2] == 'h') {
 				/* :think, or :think N (on, N tokens of reasoning at most) */
 				uint32_t b = atou(a);
@@ -1420,6 +1558,33 @@ COLD int main(void)
 				while (*a == ' ') a++;
 				wrap_cols = atou(a);
 				puts_("wrap at "); put_dec(wrap_cols); puts_(wrap_cols ? " columns\n" : " (off)\n");
+			} else if (line[1] == 's' && line[2] == 'p' && (!line[3] || line[3] == ' ')) {
+				/* :sp (show), :sp TEXT (set and saved to the card; \n a new
+				 * line), :sp - (none) */
+				if (!*a) {
+					if (!sp_len) puts_("no system prompt (/" FW_DIR_LC "/sp.txt)\n");
+					else {
+						puts_("system prompt ("); put_dec((uint32_t)sp_n); puts_(" tokens, ");
+						put_dec((uint32_t)sp_done); puts_(" in the cache):\n");
+						puts_(SP_TEXT); puts_("\n");
+					}
+				} else {
+					uint32_t k = 0;
+					if (!(a[0] == '-' && !a[1]))
+						for (const char *p = a; *p && k < SP_TEXT_MAX - 2; p++) {
+							if (p[0] == '\\' && p[1] == 'n') { SP_TEXT[k++] = '\n'; p++; }
+							else SP_TEXT[k++] = *p;
+						}
+					sp_len = k;
+					sp_clean();
+					sp_save();
+					if (model_ok) mlm_init(&M, ctx_len);
+					sp_encode();
+					if (!sp_len) puts_("no system prompt\n");
+					puts_("(new conversation)\n");
+					ui_clear();
+					if (model_ok) ui_ready();
+				}
 			} else if (line[1] == 's' && line[2] == 'd' && line[3] == 'c') {
 				const char *a = line + 6;          /* :sdclk N */
 				while (*a == ' ') a++;

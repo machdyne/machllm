@@ -8,7 +8,9 @@
  * edges, as a default-speed card does. Checks the host's CRC7 on every
  * command and counts protocol errors.
  *
- * Commands: 0 2 3 6(app) 7 8 9 12 16 17 18 41(app) 55.
+ * Commands: 0 2 3 6(app) 7 8 9 12 16 17 18 24 41(app) 55. A block
+ * written (CMD24) goes into img (dirty set), its CRC16s checked; the
+ * card answers with the CRC status token and a short busy.
  */
 
 #pragma once
@@ -35,7 +37,12 @@ struct SdCard {
 	bool reading = false;
 	uint32_t next_lba = 0;
 	int prev_sck = 0;
-	uint64_t cmds = 0, blocks = 0;
+	uint64_t cmds = 0, blocks = 0, wblocks = 0;
+	// single-block write: the host's data, sampled on rising edges
+	bool wr_wait = false, wr_on = false, dirty = false;
+	uint32_t wr_lba = 0;
+	int wr_n = 0;                   // clocks of data and CRC received
+	std::vector<int> wr_bits;
 
 	static uint8_t crc7(const uint8_t *b, int n) {
 		uint8_t c = 0;
@@ -114,6 +121,7 @@ struct SdCard {
 	int reset18 = getenv("SD_RESET_CMD18") ? atoi(getenv("SD_RESET_CMD18")) : 0;
 	bool idle_reset = false;
 	void command(int idx, uint32_t arg) {
+		if (getenv("SD_TRACE")) fprintf(stderr, "sdcard: CMD%d %08x\n", idx, arg);
 		if (idx == 18 && n18 + 1 == reset18) { n18++; idle_reset = true; reading = false; datq.clear(); fprintf(stderr, "sdcard: reset at CMD18 #%d (fault injection)\n", n18); return; }
 		if (idle_reset && idx != 0) return;
 		if (idx == 0) idle_reset = false;
@@ -143,6 +151,7 @@ struct SdCard {
 		case 17: r48(17, status()); datq.clear(); queue_block(arg); single = true; break;
 		case 18: r48(18, status()); datq.clear(); reading = true; next_lba = arg; break;
 		case 12: r48(12, status()); reading = false; datq.clear(); busy(20); break;
+		case 24: r48(24, status()); wr_wait = true; wr_on = false; wr_lba = arg; wr_bits.clear(); break;
 		default: fprintf(stderr, "sdcard: unexpected CMD%d\n", idx); errors++; break;
 		}
 	}
@@ -155,12 +164,58 @@ struct SdCard {
 	bool single = false;
 	int deaf = 0;
 	long missed = 0;
-	void step(int sck, int cmd_in) {
+	// the block the host sent: data and CRC16 per line, into img
+	void write_done() {
+		int nd = wide ? 1024 : 4096, lines = wide ? 4 : 1;
+		uint16_t c[4] = { 0, 0, 0, 0 }, got[4] = { 0, 0, 0, 0 };
+		uint8_t blk[512] = { 0 };
+		for (int i = 0; i < nd; i++) {
+			int v = wr_bits[i];
+			for (int l = 0; l < lines; l++) c[l] = crc16_add(c[l], (v >> l) & 1);
+			if (wide) blk[i / 2] |= (uint8_t)((v & 15) << (i & 1 ? 0 : 4));
+			else blk[i / 8] |= (uint8_t)((v & 1) << (7 - i % 8));
+		}
+		for (int k = 0; k < 16; k++)
+			for (int l = 0; l < lines; l++) got[l] = (uint16_t)((got[l] << 1) | ((wr_bits[nd + k] >> l) & 1));
+		bool ok = true;
+		for (int l = 0; l < lines; l++) ok = ok && c[l] == got[l];
+		if (!ok) { fprintf(stderr, "sdcard: write CRC error at block %u\n", wr_lba); errors++; }
+		else {
+			size_t o = (size_t)wr_lba * 512;
+			if (o + 512 <= img.size()) { for (int i = 0; i < 512; i++) img[o + i] = blk[i]; dirty = true; }
+			else { fprintf(stderr, "sdcard: write past the card's end (block %u)\n", wr_lba); errors++; }
+			wblocks++;
+		}
+		// the CRC status token on DAT0 (0 010 1: accepted; 0 101 1: CRC
+		// error), then busy while the block is "programmed"
+		for (int i = 0; i < 2; i++) datq.push_back(0xf);
+		int tok[5] = { 0, 0, ok ? 1 : 0, ok ? 0 : 1, 1 };
+		if (!ok) { tok[1] = 1; tok[2] = 0; tok[3] = 1; }
+		for (int i = 0; i < 5; i++) datq.push_back(0xe | tok[i]);
+		for (int i = 0; i < 40; i++) datq.push_back(0xe);
+		datq.push_back(0xf);
+	}
+
+	void step(int sck, int cmd_in, int dat_in = 0xf) {
+		if (sck && !prev_sck && (wr_wait || wr_on)) {
+			// rising: the host's data lines
+			int v = wide ? (dat_in & 15) : (dat_in & 1);
+			if (wr_wait) { if (v == 0) { wr_wait = false; wr_on = true; wr_n = 0; } }
+			else {
+				int nd = wide ? 1024 : 4096;
+				if (wr_n < nd + 16) { wr_bits.push_back(v); wr_n++; }
+				else {
+					if (v != (wide ? 15 : 1)) { fprintf(stderr, "sdcard: write without its end bit\n"); errors++; }
+					wr_on = false;
+					write_done();
+				}
+			}
+		}
 		if (sck && !prev_sck) {
 			// rising: sample CMD
 			if (deaf > 0 || single) {
 				if (deaf > 0) deaf--;
-				if (!rx_on && cmd_in == 0) { missed++; fprintf(stderr, "sdcard: command sent before the card's 8 clocks after a read\n"); errors++; }
+				if (!rx_on && cmd_in == 0) { missed++; fprintf(stderr, "sdcard: command sent before the card's 8 clocks after a read (%s, %d left)\n", single ? "reading" : "after", single ? (int)datq.size() : deaf); errors++; }
 			} else if (cmdq.empty()) {
 				if (!rx_on && cmd_in == 0) { rx_on = true; rx = 0; rx_bits = 0; }
 				if (rx_on) {

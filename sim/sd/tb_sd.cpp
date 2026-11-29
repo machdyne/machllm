@@ -7,6 +7,9 @@
  * loads the named file and compares it with the file on disk.
  *
  *   tb_sd card.img NAME.MLM file.mlm
+ *   tb_sd card.img -w DIR NAME file out.img   fat_write file as DIR/NAME
+ *                                             (from the root: "sys/machllm"), the
+ *                                             card as it is then into out.img
  */
 #include <cstdio>
 #include <cstdlib>
@@ -39,9 +42,10 @@ extern "C" void dram_fail(int code, long long t)
 static void tick()
 {
 	int cmd_host = top->sd_cmd_oe ? top->sd_cmd_o : 1;
-	card.step(top->sd_sck, cmd_host);
+	int dat_host = top->sd_dat_oe ? top->sd_dat_o : 0xf;
+	card.step(top->sd_sck, cmd_host, dat_host);
 	top->sd_cmd_i = top->sd_cmd_oe ? top->sd_cmd_o : card.cmd_out;
-	top->sd_dat_i = card.dat_out;
+	top->sd_dat_i = top->sd_dat_oe ? top->sd_dat_o : card.dat_out;
 	top->clk = 0; top->eval();
 	top->clk = 1; top->eval();
 	cycles++;
@@ -91,6 +95,23 @@ int main(int argc, char **argv)
 	rc = fat_mount(&fat, &sd, 0x1ff00000, 0);
 	fprintf(stderr, "fat_mount %d: fat32 %d spc %u\n", rc, fat.fat32, fat.spc);
 	if (rc) return 1;
+	if (!strcmp(argv[2], "-w") && argc > 6) {
+		uint32_t d = argv[3][0] ? fat_dir(&fat, argv[3]) : 0;
+		if (argv[3][0] && !d) { fprintf(stderr, "no directory %s\n", argv[3]); return 1; }
+		FILE *fw = fopen(argv[5], "rb");
+		if (!fw) { perror(argv[5]); return 1; }
+		uint32_t n = (uint32_t)fread(mem + 0x1000000, 1, 1 << 20, fw);
+		fclose(fw);
+		uint64_t c0 = cycles, b0 = card.wblocks;
+		rc = fat_write(&fat, d, argv[4], 0x1000000, n);
+		fprintf(stderr, "fat_write %s/%s, %u bytes: %d; %llu blocks written in %llu cycles, %d card errors\n",
+		        argv[3], argv[4], n, rc, (unsigned long long)(card.wblocks - b0),
+		        (unsigned long long)(cycles - c0), card.errors);
+		FILE *fo = fopen(argv[6], "wb");
+		fwrite(card.img.data(), 1, card.img.size(), fo);
+		fclose(fo);
+		return rc || card.errors ? 1 : 0;
+	}
 	find f = { argv[2], 0, 0, 0 };
 	fat_list(&fat, cb, &f);
 	if (!f.found) { fprintf(stderr, "%s not found\n", argv[2]); return 1; }

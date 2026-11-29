@@ -32,9 +32,9 @@ the release zips). With yowasp: `ECPBRAM="python3 tools/ecpbram.py"
 ECPPACK=yowasp-ecppack` (yowasp's own ecpbram lacks its database).
 `tools/timing_iter.sh 90 1 2` places seeds side by side (`soc.config`
 is then the chosen `sN.config`). At 90 MHz only some seeds meet timing;
-the Makefile's defaults are the ones that did last: seed 3 and
-`--placer-heap-timingweight 30 --placer-heap-critexp 4` (memory side
-90.1 MHz, CPU 56.7). The margin is small and any change to the design
+the Makefile's defaults are the ones that did last: seed 2 on Sergei
+ML2, 3 on Mozart ML2, and `--placer-heap-timingweight 30
+--placer-heap-critexp 4` (see architecture.md for the clocks). The margin is small and any change to the design
 can move it: try the seeds again (6 passed before). Another nextpnr
 version can place differently, so check `pnr.log`'s clocks.
 
@@ -61,7 +61,7 @@ The model the system is built for (1-bit weights; see
 ```
 python3 tools/mlm_convert.py gguf Bonsai-1.7B-Q1_0.gguf build/models/bonsai.mlm   # 244 MB, a few minutes
 ref/mlm_run build/models/bonsai.mlm -i "The capital of France is" -n 16          # the same arithmetic on the PC
-tools/mkcard.sh /media/you/CARD build/models/bonsai.mlm                            # -> BONSAI.MLM
+tools/mkcard.sh /media/you/CARD build/models/bonsai.mlm                            # -> /sys/machllm/bonsai.mlm
 ```
 
 Use the `make MEM_MHZ=90` bitstream (DDR3 at 180). The firmware samples
@@ -97,14 +97,42 @@ the last 32 bytes of the RAM).
 
 ## The card
 
-FAT32 (or FAT16), models in the **root directory** with **8.3 names**
-ending in `.MLM`. The firmware lists them at power-up and loads the
-first.
+FAT32 (or FAT16). machllm's files go in **`/sys/machllm/`** (Zeitlos's
+scheme: nothing in the root), with **8.3 names**:
+
+| File | |
+|---|---|
+| `/sys/machllm/bonsai.mlm` | the model (any `*.mlm` there; the first is loaded at power-up, `:load N` picks another) |
+| `/sys/machllm/sp.txt` | the system prompt, if there is one (below) |
 
 ```
-tools/mkcard.sh /media/you/CARD build/models/stories42M.mlm   # -> STORIES4.MLM
-tools/mkcard.sh -i card.img 512 a.mlm b.mlm                   # an image to dd
+tools/mkcard.sh /media/you/CARD build/models/bonsai.mlm sp.txt   # -> /sys/machllm/bonsai.mlm, sp.txt
+tools/mkcard.sh -i card.img 512 a.mlm b.mlm                      # an image to dd
 ```
+
+A model left in the card's root is not loaded; the console says where
+it belongs.
+
+### The system prompt
+
+`/sys/machllm/sp.txt` (plain text, UTF-8, up to 8 KB; line ends and
+tabs as any editor writes them) goes at the start of every
+conversation, in Qwen3's system turn: who the model is, how it should
+answer, facts it should know. It is read into the KV cache once, in
+the background after the model loads (while the welcome screen waits
+for keys: about 0.42 s a token, so a 100-token prompt is ready about
+40 s after loading); a question asked before that waits for the rest.
+A new conversation (F1, `:reset`, a full context) goes back to the end
+of the system prompt, so it is not read again. At most 1,024 tokens
+(and half the context).
+
+`:sp` shows it; `:sp TEXT` replaces it and saves it to the card as
+`/sys/machllm/sp.txt` (`\n` in TEXT starts a new line); `:sp -` removes
+it (the file stays, empty). Each starts a new conversation. Only chat
+models (Qwen3, Bonsai) use it. The card is written a block at a time
+(the file's own clusters reused, more allocated or the rest freed; a
+FAT32 card's free-cluster count kept); files the board writes are dated
+2026-11-29 (it has no clock).
 
 ## The screen and keyboard
 
@@ -169,11 +197,12 @@ a generation.
 |---|---|
 | `:models` | list the card's models |
 | `:load N` | load model N |
-| `:ctx N` | context length (default 512; up to the image's ctx_max and 1024) |
+| `:ctx N` | context length (default 2048, the most; up to the image's ctx_max) |
+| `:sp [TEXT\|-]` | the system prompt: show, replace (saved to the card; `\n` a new line), remove |
 | `:temp T` | temperature x100 (default 50, Bonsai's recommendation, with top-p 0.85 and top-k 20; 0 = greedy) |
 | `:think [N]` | thinking on/off; with N: on, at most N tokens of reasoning (default 256) |
 | `:n N` | most tokens per answer (default 256) |
-| `:reset` | forget the conversation |
+| `:reset` | forget the conversation (the system prompt stays) |
 | `:quit` | back to machboot: PROGRAMN (pin M8) pulled low, the FPGA reloads from flash address 0 |
 | `:bw` | bandwidth test again |
 | `:gap N` | DDR3 stream fallback: N idle cycles per burst (see below) |
@@ -197,4 +226,5 @@ a generation.
 | text differs from `mlm_run` but the self-tests pass | `:o` (no overlap), then `:g`, then `:gap 1`, the prompt again after each; please report which helped |
 | `sd card: error N` | N: 10-18 initialisation step, 20-32 a read (30 timeout, 31 CRC) |
 | `no FAT file system` | the first partition is not FAT16/32 |
+| `no /sys/machllm/ directory` | the models go in `/sys/machllm/` (`tools/mkcard.sh` puts them there) |
 | `not a usable model image` | wrong file, or a format version mismatch: reconvert |

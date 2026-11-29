@@ -17,6 +17,7 @@
  * below FW_SCRATCH */
 #define FW_SCRATCH  0x1fc00000u
 #define FW_TOKS     (FW_SCRATCH + 0x40000u)
+#define FW_LINE     (FW_TOKS + 0x30000u)    /* the line editor's line (512 B) */
 
 #define LED         REG(0x70000000)
 #define SYS_ID      REG(0x70000004)

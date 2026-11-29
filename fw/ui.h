@@ -16,6 +16,7 @@ void ui_set_think(int on);             /* the status line says whether thinking 
 void ui_think_begin(void);            /* the model's reasoning, dimmed */
 void ui_think_end(void);
 void ui_progress(int i, int n);
+void ui_progress_of(const char *what, int i, int n);   /* the same, another label */
 void ui_user(const char *line);
 void ui_answer_begin(void);
 void ui_out(uint8_t b);

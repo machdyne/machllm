@@ -16,6 +16,11 @@
  *                tokens are read and rewound (the output must not change)
  *   -chat        the prompt as a Qwen3 chat turn, non-thinking (as the
  *                firmware); -think: the thinking turn
+ *   -sys TEXT    a system turn before it (the firmware's sp.txt); -chat
+ *   -ach N       attend up to N positions in one piece (a multiple of 128,
+ *                256 to 640), beyond in pieces of N rounded down to 256:
+ *                the long-context path at shorter contexts
+ *   -core        the output head over the core vocabulary only
  */
 
 #include <stdio.h>
@@ -86,6 +91,8 @@ void mlm_dump(const char *what, const int32_t *v, int n, int e)
 void plat_eng_start(uint32_t addr, uint32_t stride, uint32_t rows,
                     uint32_t groups, uint32_t qbits, int bank)
 {
+	/* the engine streams 16-byte blocks: what it would not read right */
+	if ((addr | stride) & 15) { fprintf(stderr, "plat_eng_start: address %08x or stride %u not 16-byte aligned\n", addr, stride); exit(9); }
 	for (int b = 0; b < ENG_X_MAX / 32; b++) xd8[b] = (uint8_t)(xdbuf[b] & 15);
 	eng_dot_spec(mem, (const int8_t *)xbuf, xd8, obufs[bank], addr, stride, rows, groups, qbits);
 	rows_b[bank] = rows;
@@ -117,6 +124,7 @@ int main(int argc, char **argv)
 {
 	const char *path = 0, *prompt = "", *ids = 0;
 	int steps = 64, ctx = 0, dump = 0, quiet = 0, chat = 0, rw = 0, core = 0;
+	const char *sys = 0;
 	double temp = 0.0, topp = 0.9;
 	uint32_t seed = 1;
 	for (int i = 1; i < argc; i++) {
@@ -130,9 +138,11 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "-d")) dump = 1;
 		else if (!strcmp(argv[i], "-q")) quiet = 1;
 		else if (!strcmp(argv[i], "-chat")) chat = 1;
+		else if (!strcmp(argv[i], "-sys") && i + 1 < argc) { sys = argv[++i]; chat = chat ? chat : 1; }
 		else if (!strcmp(argv[i], "-rw") && i + 1 < argc) rw = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "-think")) chat = 2;
 		else if (!strcmp(argv[i], "-core")) core = 1;
+		else if (!strcmp(argv[i], "-ach") && i + 1 < argc) mlm_att_ch = (uint32_t)atoi(argv[++i]);
 		else path = argv[i];
 	}
 	if (!path) { fprintf(stderr, "usage: mlm_run model.mlm [options]\n"); return 1; }
@@ -157,15 +167,22 @@ int main(int argc, char **argv)
 		        (const char *)mem + h->name_off, (unsigned)n, h->dim, h->n_layers, h->n_heads,
 		        h->n_kv_heads, h->vocab, m.ctx, m.mem_end >> 20);
 
-	uint32_t toks[1024];
+	uint32_t toks[4096];
 	int nt = 0;
 	if (h->flags & MLM_F_BOS) toks[nt++] = h->bos_id;
 	if (ids) {
 		char *s = strdup(ids), *tk = strtok(s, " ,");
 		while (tk && nt < 1024) { toks[nt++] = (uint32_t)atoi(tk); tk = strtok(0, " ,"); }
 	} else if (chat && prompt[0]) {
-		/* fw/main.c's chat turn */
+		/* fw/main.c's chat turn (after its system turn: sp_encode) */
 		nt = 0;
+		if (sys && sys[0]) {
+			toks[nt++] = h->im_start_id;
+			nt += mlm_encode(&m, "system\n", toks + nt, 8);
+			nt += mlm_encode_words(&m, sys, toks + nt, 2048, 0);
+			toks[nt++] = h->im_end_id;
+			nt += mlm_encode(&m, "\n", toks + nt, 2);
+		}
 		toks[nt++] = h->im_start_id;
 		nt += mlm_encode(&m, "user\n", toks + nt, 1000 - nt);
 		nt += mlm_encode(&m, prompt, toks + nt, 1000 - nt);
