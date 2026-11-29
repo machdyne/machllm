@@ -46,8 +46,8 @@ Cyrillic, Chinese, Japanese, Korean, punctuation, mathematics (π, ∑,
 ≤ ...), arrows, box drawing, symbols and emoji (monochrome; a skin tone
 or a joined sequence shows as its parts). Not shown ("?"): the scripts
 that need shaping, combining or right-to-left order (Arabic, Hebrew,
-Indic, Thai, ...). Narrow glyphs are drawn a pixel bolder, as the ASCII
-font. If a screenful of different ideographs needs more than 512 tiles,
+Indic, Thai, ...). ASCII is Unifont too (the screen's built-in font,
+`tools/gen_font.py`), so all text is one font. If a screenful of different ideographs needs more than 512 tiles,
 the conversation's oldest rows go blank early.
 
 By default the converter keeps only the tokens of characters shown:

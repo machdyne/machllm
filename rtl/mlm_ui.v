@@ -9,7 +9,8 @@
  * characters of 8 x 16 pixels (400 lines, centred: 40 blank lines
  * above and below). A cell is 12 bits, {colour[1:0], glyph[9:0]}, two
  * block RAMs for all 2,000. Glyphs 32..127 come from the 8x16 font
- * (rtl/mlm_font8x16.hex, in logic, not block RAM; 127 is a solid block,
+ * (rtl/mlm_font8x16.hex: GNU Unifont's ASCII, tools/gen_font.py; in
+ * logic, not block RAM; 127 is a solid block,
  * the cursor); glyphs 128..639 are the 512 slots of the glyph cache, 8 x
  * 16 tiles the firmware writes (any character: a wide one is two tiles
  * in two cells), four block RAMs. Colours: 0 text, 1 the user's words,

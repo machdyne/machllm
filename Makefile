@@ -11,8 +11,8 @@
 BOARD ?= sergei_ml2
 # placement seed and placer options. With the screen (UI=1): MEM_MHZ=75
 # meets timing with seed 3; MEM_MHZ=90 with seed 3 and a stronger timing
-# weight: Sergei ML2 memory side 94.2 MHz, CPU 55.8 (54 needed); Mozart
-# ML2 94.1 and 56.3.
+# weight: Sergei ML2 memory side 94.1 MHz, CPU 56.0 (54 needed); Mozart
+# ML2 94.0 and 55.5.
 # Results depend on the nextpnr version (these: yowasp-nextpnr-ecp5).
 SEED ?= 3
 # the firmware's per-section profiler (:v); off on boards: its RAM is the

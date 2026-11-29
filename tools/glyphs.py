@@ -7,7 +7,8 @@
 # the screen's glyph cache, and the set of characters machllm shows.
 #
 #   glyphs.py tbhdr OUT.h CHARS   tiles for sim/ui's testbench
-#   glyphs.py attach IMAGE.mlm    append the glyph table to an image (tests)
+#   glyphs.py attach IMAGE.mlm    the current glyph table into an image (replaced
+#                                 in place, or appended to one without)
 #
 # A glyph is a list of 8x16 tiles of 16 bytes each (one byte a row, the
 # leftmost pixel the MSB): one tile narrow, two (left, right) wide.
@@ -99,19 +100,22 @@ def table(cps):
     ents, tiles, off = [], [], hdr
     for c in cps:
         t = F[c]
-        if len(t) == 1:
-            # narrow glyphs drawn a pixel bolder, as the screen's ASCII font
-            # (Unifont's strokes are one pixel; wide ones stay as drawn)
-            t = [bytes(b | (b >> 1) for b in t[0])]
         ents.append(struct.pack('<II', c | ((len(t) == 2) << 31), off))
         for x in t: tiles.append(x); off += 16
     return struct.pack('<I', len(cps)) + b''.join(ents) + b''.join(tiles), len(cps)
 
 def attach(path):
-    """append the glyph table to an image that has none (tests)"""
+    """the current glyph table into an image: in place of the one it has
+    (when of the same size: an image converted with an earlier table),
+    else appended (an image without one, for tests)"""
     import struct
     d = bytearray(open(path, 'rb').read())
     blk, n = table([c for c in font() if in_ranges(c)])
+    off0, n0 = struct.unpack_from('<II', d, 192)
+    if off0 and n0 == n and off0 + len(blk) <= len(d):
+        d[off0:off0 + len(blk)] = blk
+        open(path, 'wb').write(d)
+        return n
     while len(d) % 16: d.append(0)
     off = len(d)
     d += blk

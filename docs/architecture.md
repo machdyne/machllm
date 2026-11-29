@@ -79,8 +79,8 @@ Timing (seed 3):
 
 | | memory side (90.0 needed) | CPU (54.0) | pixel clock (25.2) |
 |---|---|---|---|
-| Sergei ML2 | 94.2 MHz | 55.8 | 52.6 |
-| Mozart ML2 | 94.1 MHz | 56.3 | 52.9 |
+| Sergei ML2 | 94.1 MHz | 56.0 | 56.1 |
+| Mozart ML2 | 94.0 MHz | 55.5 | 60.2 |
 
 The CPU's two slowest paths are structural: a load from the main RAM
 into the CPU's late result, and the vector unit's writes into it, both
@@ -131,7 +131,7 @@ board (bonsai-v1 to v4) while every simulation passed.
 | `rtl/mlm_soc.v` | the system |
 | `rtl/mlm_engine.v` | matrix-vector engine and GLU unit |
 | `rtl/mlm_vu.v` | vector unit |
-| `rtl/mlm_ui.v`, `rtl/mlm_font8x16.hex`, `rtl/mlm_hid_rom.v`, `rtl/mem/mlm_vpll.v` | screen (text mode, TMDS) and keyboard (nand2mario's usb_hid_host from Zeitlos's `rtl/ext`) |
+| `rtl/mlm_ui.v`, `rtl/mlm_font8x16.hex`, `rtl/mlm_hid_rom.v`, `rtl/mem/mlm_vpll.v` | screen (text mode, TMDS; ASCII in GNU Unifont, `tools/gen_font.py`) and keyboard (nand2mario's usb_hid_host from Zeitlos's `rtl/ext`) |
 | `rtl/mlm_mul18s.v`, `rtl/mlm_mul16r.v` | DSP multipliers (signed 18x18, unsigned 16x16) |
 | `rtl/mem/mlm_ddr3.v`, `mlm_ddr3_ctrl.v` | DDR3 (forked from Zeitlos) |
 | `rtl/mem/mlm_ddr3_clk.v`, `mlm_pll.v` | DDR3 clocking (Zeitlos's, with the clock as a parameter) |
