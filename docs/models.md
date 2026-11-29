@@ -8,7 +8,7 @@ published as GGUF `Q1_0`. 4- and 8-bit weight models were dropped on
 ## Bonsai 1.7B
 
 ```
-python3 tools/mlm_convert.py gguf Bonsai-1.7B-Q1_0.gguf build/models/bonsai.mlm   # 230 MB, a few minutes
+python3 tools/mlm_convert.py gguf Bonsai-1.7B-Q1_0.gguf build/models/bonsai.mlm   # 244 MB, a few minutes
 ./ref/mlm_run build/models/bonsai.mlm -i "The capital of France is" -n 16 -t 0
 python3 tools/gguf_ref.py Bonsai-1.7B-Q1_0.gguf "ids"      # float forward pass of the GGUF
 tools/mkcard.sh /media/you/CARD build/models/bonsai.mlm
@@ -30,29 +30,53 @@ wrong on the board, it is a hardware problem.
 | | |
 |---|---|
 | layout | dim 2048, FFN 6144, 28 layers, 16 query / 8 KV heads of 128, QK-norm, tied head, vocabulary 151,669 |
-| vocabulary in the image | 101,064 of 151,669 tokens (below) |
-| image | 230 MB (weights ~229 MB read per token) + caches for 512 positions |
+| vocabulary in the image | 139,719 of 151,669 tokens (below) |
+| image | 244 MB (weights ~240 MB read per token, the glyph table 1.9 MB) + caches for 512 positions |
 | check | same top-5 next tokens as the float pass of the GGUF, logits within ~1% |
 | sampling (firmware default) | temperature 0.5, top-k 20, top-p 0.85, as PrismML recommends; `:temp 0` for greedy |
 
-## The vocabulary, cut to what the screen shows
+## What the screen shows, and the vocabulary
 
-By default the converter keeps only the tokens machllm can show:
+The screen draws ASCII from its own font and every other character
+from a **glyph cache** (`rtl/mlm_ui.v`, `fw/ui.c`): the image carries a
+table of GNU Unifont glyphs (8x16, and 16x16 for wide characters; 49,012
+glyphs, 1.9 MB), and a character's tiles go into one of 512 on-chip
+slots when it is first shown. Shown: Latin with accents, Greek,
+Cyrillic, Chinese, Japanese, Korean, punctuation, mathematics (π, ∑,
+≤ ...), arrows, box drawing, symbols and emoji (monochrome; a skin tone
+or a joined sequence shows as its parts). Not shown ("?"): the scripts
+that need shaping, combining or right-to-left order (Arabic, Hebrew,
+Indic, Thai, ...). Narrow glyphs are drawn a pixel bolder, as the ASCII
+font. If a screenful of different ideographs needs more than 512 tiles,
+the conversation's oldest rows go blank early.
+
+By default the converter keeps only the tokens of characters shown:
 every special token, the 256 single bytes, every token whose text is
-ASCII, Latin (to U+024F), punctuation, currency, arrows or emoji, and
-every token a BPE merge needs on the way to one of those (so any such
-text encodes exactly as with the whole vocabulary). For Bonsai that is
-101,064 of 151,669: the rest is CJK (21%), other scripts (9%) and Greek
-and Cyrillic (3%). The output head (39 of the 242 MB read
-per token) is a third shorter: about 13 MB less read per token (~5%),
-and its top-k scan a third shorter. The model can no longer
-pick a token it could not show (the screen printed those as "?"). On
-five test questions, greedy, four English answers were identical to the
-whole vocabulary's; asked to translate into Japanese, the whole
-vocabulary writes Japanese (on the screen: "???") and the cut one,
-without those tokens, repeats an English phrase instead.
-`--vocab all` keeps every token (the serial console passes UTF-8 on, so
-a terminal there could show the rest).
+all shown characters, and every token a BPE merge needs on the way to
+one of those (so such text encodes exactly as with the whole
+vocabulary). For Bonsai that is 139,719 of 151,669 tokens (image 244 MB
+with the glyph table).
+
+The kept tokens come in two parts: first the **core** (100,665 for
+Bonsai: English, accented Latin, punctuation, symbols, emoji), then
+Chinese, Japanese, Korean, Cyrillic and Greek. The output head reads
+every row for every token, so the firmware scans only the core rows
+until a conversation needs more: a question with such a character, or
+one naming such a language ("in Chinese", "Russian", "hiragana", ...),
+switches the conversation to the whole head (~11 MB more read a token,
+~0.017 s). English answers are therefore as fast as before the glyph
+cache, and greedy answers with the core head are word for word those of
+the earlier image that kept only the core (`ref/mlm_run -core`).
+`:vocab all` always scans everything, `:vocab auto` is the default. The model cannot pick a token it could not show;
+it can still spell a character byte by byte, and the glyph table holds
+every glyph of the shown ranges for that. `--vocab all` keeps every
+token; `--no-glyphs` leaves the glyph table out (the screen then shows
+ASCII and "?").
+
+In a 16-question test (`tools/qa_set.txt`) Bonsai answered in Chinese,
+Japanese and Korean usefully but not reliably, and in Russian and Greek
+fluently but wrongly: the model's knowledge outside English is thin at
+this size.
 
 ## Other models
 

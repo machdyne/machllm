@@ -649,17 +649,25 @@ static int residual(int32_t *h, int eh, const int32_t *v, int ev, int n)
 	return e;
 }
 
-/* the token's row of the (1-bit) embedding: +-m per weight */
+/* the token's row of the embedding: +-m per weight (1-bit), or -m, 0,
+ * +m (ternary) */
 static int embed(mlm_ctx_t *m, uint32_t tok, int32_t *dst)
 {
 	const mlm_tensor_t *t = &m->hdr->emb;
 	const uint8_t *row = MEM(t->off + tok * t->row_stride);
+	uint32_t cb = eng_chunk_bytes(t->qbits);
 	for (uint32_t g = 0; g < t->groups; g++) {
-		const uint8_t *ch = row + (g / 4) * ENG_CHUNK;
+		const uint8_t *ch = row + (g / 4) * cb;
 		int32_t mg = (int32_t)((uint32_t)ch[2 * (g % 4)] | ((uint32_t)ch[2 * (g % 4) + 1] << 8));
-		const uint8_t *d = ch + 8 + (g % 4) * 16;
-		for (int k = 0; k < 128; k++)
-			dst[g * 128 + k] = ((d[k >> 3] >> (k & 7)) & 1) ? mg : -mg;
+		if (t->qbits == 2) {
+			const uint8_t *d = ch + 8 + (g % 4) * 32;
+			for (int k = 0; k < 128; k++)
+				dst[g * 128 + k] = (((d[k >> 2] >> (2 * (k & 3))) & 3) - 1) * mg;
+		} else {
+			const uint8_t *d = ch + 8 + (g % 4) * 16;
+			for (int k = 0; k < 128; k++)
+				dst[g * 128 + k] = ((d[k >> 3] >> (k & 7)) & 1) ? mg : -mg;
+		}
 	}
 	return t->exp;
 }
@@ -733,6 +741,7 @@ int mlm_init(mlm_ctx_t *m, uint32_t ctx)
 			wr32(a, 0x00010001u); wr32(a + 4, 0x00010001u);
 		}
 	m->pos = 0;
+	m->head_rows = 0;
 	m->n_dot = 0;
 	m->dot_rows = 0;
 	if (!m->rng) m->rng = 0x2545f491u;
@@ -900,14 +909,14 @@ int mlm_step_ex(mlm_ctx_t *m, uint32_t token, int logits)
 			uint32_t g0 = r0 / ENG_GROUP, ng = (uint32_t)ph / ENG_GROUP;
 			if (pc + 1 < np) {
 				/* into bank 1, read under the next piece's gate */
-				plat_eng_start(L->w2.off + (g0 / 4) * ENG_CHUNK, L->w2.row_stride, (uint32_t)dim,
+				plat_eng_start(L->w2.off + (g0 / 4) * eng_chunk_bytes(L->w2.qbits), L->w2.row_stride, (uint32_t)dim,
 				               ng, L->w2.qbits, 1);
 				plat_eng_wait();
 				exd0 = exd;
 				m->n_dot++; m->dot_rows += (uint32_t)dim;
 				continue;
 			}
-			plat_eng_dot(L->w2.off + (g0 / 4) * ENG_CHUNK, L->w2.row_stride, (uint32_t)dim,
+			plat_eng_dot(L->w2.off + (g0 / 4) * eng_chunk_bytes(L->w2.qbits), L->w2.row_stride, (uint32_t)dim,
 			             ng, L->w2.qbits);
 			m->n_dot++; m->dot_rows += (uint32_t)dim;
 			if (pc == 0) {
@@ -935,9 +944,10 @@ int mlm_step_ex(mlm_ctx_t *m, uint32_t token, int logits)
 	/* chunks of ENG_OUT_MAX rows, alternating banks: the CPU scans one
 	 * chunk while the engine computes the next */
 	const mlm_tensor_t *ht = &hd->head;
-	uint32_t nch = (hd->vocab + ENG_OUT_MAX - 1) / ENG_OUT_MAX;
+	uint32_t nv = (m->head_rows && m->head_rows < hd->vocab) ? m->head_rows : hd->vocab;
+	uint32_t nch = (nv + ENG_OUT_MAX - 1) / ENG_OUT_MAX;
 	for (uint32_t c = 0; c < nch; c++) {
-		uint32_t r0 = c * ENG_OUT_MAX, n = hd->vocab - r0;
+		uint32_t r0 = c * ENG_OUT_MAX, n = nv - r0;
 		if (n > ENG_OUT_MAX) n = ENG_OUT_MAX;
 		if (c == 0) {
 			plat_eng_start(ht->off, ht->row_stride, n, ht->groups, ht->qbits, 0);
@@ -945,7 +955,7 @@ int mlm_step_ex(mlm_ctx_t *m, uint32_t token, int logits)
 		}
 		plat_eng_wait();
 		if (c + 1 < nch) {
-			uint32_t r1 = r0 + ENG_OUT_MAX, n1 = hd->vocab - r1;
+			uint32_t r1 = r0 + ENG_OUT_MAX, n1 = nv - r1;
 			if (n1 > ENG_OUT_MAX) n1 = ENG_OUT_MAX;
 			plat_eng_start(ht->off + r1 * ht->row_stride, ht->row_stride, n1, ht->groups,
 			               ht->qbits, (int)((c + 1) & 1));

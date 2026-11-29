@@ -14,7 +14,7 @@ SYS_MHZ ?= 48
 PROFILE ?= 1
 MEM_MHZ ?= $(SYS_MHZ)
 
-all: $(OUT)/fw.hex
+all: $(OUT)/fw.hex $(OUT)/fw.hex.p
 
 $(OUT)/fw.elf: $(SRC) common/*.h hw.h ui.h link.ld
 	mkdir -p $(OUT)
@@ -40,3 +40,7 @@ sim:
 # the same for the two-clock SOC simulation (CPU 50 MHz, memory side 75)
 sim2c:
 	$(MAKE) OUT=../build/sim2c SYS_MHZ=50 MEM_MHZ=75 CFLAGS_EXTRA="-DSIM -DSIM_UART_DIV=50" all
+
+# the RAM's 16 two-bit slices (rtl/mlm_soc.v)
+$(OUT)/fw.hex.p: $(OUT)/fw.hex ../tools/hexslice.py
+	python3 ../tools/hexslice.py $<

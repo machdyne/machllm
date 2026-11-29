@@ -8,7 +8,7 @@
 #
 #   python3 gguf_read.py model.gguf     prints the metadata and tensors
 
-import struct, sys
+import os, struct, sys
 import numpy as np
 
 # value types
@@ -17,9 +17,11 @@ _SCALAR = {T_U8: '<B', T_I8: '<b', T_U16: '<H', T_I16: '<h', T_U32: '<I', T_I32:
            T_F32: '<f', T_BOOL: '<?', T_U64: '<Q', T_I64: '<q', T_F64: '<d'}
 
 # tensor types we read (ggml numbering)
-GGML_F32, GGML_F16, GGML_BF16, GGML_Q1_0 = 0, 1, 30, 41
+GGML_F32, GGML_F16, GGML_BF16, GGML_Q1_0, GGML_Q2_0 = 0, 1, 30, 41, 42
 QK1_0 = 128                     # Q1_0: fp16 scale, then 128 sign bits LSB first; 1 = +d, 0 = -d
 Q1_0_BYTES = 2 + QK1_0 // 8
+QK2_0 = 128                     # Q2_0 (ternary): fp16 scale, then 128 2-bit codes q,
+Q2_0_BYTES = 2 + QK2_0 // 4     # four a byte from bit 0; w = (q - 1) d, q = 3 unused
 
 
 class GGUF:
@@ -91,6 +93,7 @@ class GGUF:
         if typ == GGML_F32: size = 4 * n
         elif typ in (GGML_F16, GGML_BF16): size = 2 * n
         elif typ == GGML_Q1_0: size = n // QK1_0 * Q1_0_BYTES
+        elif typ == GGML_Q2_0: size = n // QK2_0 * Q2_0_BYTES
         else: raise ValueError('%s: tensor type %d not supported' % (name, typ))
         a = self.data0 + off
         return typ, self.mm[a:a + size]
@@ -102,6 +105,9 @@ class GGUF:
         if typ == GGML_F32: v = np.frombuffer(b, '<f4').astype(np.float32)
         elif typ == GGML_F16: v = np.frombuffer(b, '<f2').astype(np.float32)
         elif typ == GGML_BF16: v = (np.frombuffer(b, '<u2').astype(np.uint32) << 16).view(np.float32)
+        elif typ == GGML_Q2_0:
+            d, q = self.q2_0(name)
+            v = (q.astype(np.float32) - 1.0) * np.repeat(d, QK2_0, -1)
         else:
             d, bits = self.q1_0(name)
             v = np.where(bits, 1.0, -1.0).astype(np.float32) * np.repeat(d, QK1_0, -1)
@@ -118,6 +124,21 @@ class GGUF:
         bits = np.unpackbits(blk[..., 2:], axis=-1, bitorder='little').astype(bool)
         return d, bits.reshape(rows, cols)
 
+    def q2_0(self, name):
+        """a Q2_0 tensor as (scales float32 [rows, cols/128], codes uint8 [rows, cols])"""
+        typ, b = self.raw(name)
+        if typ != GGML_Q2_0:
+            raise ValueError('%s is not Q2_0' % name)
+        rows, cols = self.shape(name)
+        blk = np.asarray(b).reshape(rows, cols // QK2_0, Q2_0_BYTES)
+        d = blk[..., 0:2].copy().view('<f2')[..., 0].astype(np.float32)
+        c = blk[..., 2:]
+        q = np.stack([(c >> s) & 3 for s in (0, 2, 4, 6)], -1)   # byte j: codes 4j..4j+3
+        if Q2_0_ORDER == 'strided':                            # byte j: j, j+32, j+64, j+96
+            q = np.stack([(c >> s) & 3 for s in (0, 2, 4, 6)], -2)
+        return d, q.reshape(rows, cols)
+
+Q2_0_ORDER = os.environ.get('Q2_0_ORDER', 'packed')
 
 if __name__ == '__main__':
     g = GGUF(sys.argv[1])

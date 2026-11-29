@@ -171,17 +171,25 @@ int main(int argc, char **argv)
 			fprintf(stderr, "\n[tb_soc: done after %llu cycles, %llu card blocks]\n",
 			        (unsigned long long)cycles, (unsigned long long)card.blocks);
 #ifdef TB_UI
-			{	/* the screen's cells: one line a row, the colour digit before each character */
+			{	/* the screen's cells: one line a row, the colour digit before each
+				 * character ('#': a glyph-cache slot) */
 				FILE *f = fopen("ui_screen.txt", "w");
 				for (int r = 0; r < 25; r++) {
 					for (int c = 0; c < 80; c++) {
 						unsigned v = top->rootp->mlm_soc__DOT__g_ui__DOT__ui__DOT__cells[r * 80 + c];
-						fprintf(f, "%u%c", (v >> 7) & 3, (v & 127) == 127 ? '@' : (v & 127) < 32 ? ' ' : (int)(v & 127));
+						unsigned g = v & 1023;
+						fprintf(f, "%u%c", (v >> 10) & 3, g >= 128 ? '#' : g == 127 ? '@' : g < 32 ? ' ' : (int)g);
 					}
 					fprintf(f, "\n");
 				}
 				fprintf(f, "ROWBG %07x\n", (unsigned)top->rootp->mlm_soc__DOT__g_ui__DOT__ui__DOT__rowbg);
 				fclose(f);
+				/* and the cells and the glyph cache as they are (tools/ui_render.py draws them) */
+				FILE *b = fopen("ui_ram.bin", "wb");
+				for (int i = 0; i < 2048; i++) { uint32_t v = top->rootp->mlm_soc__DOT__g_ui__DOT__ui__DOT__cells[i]; fwrite(&v, 4, 1, b); }
+				for (int i = 0; i < 2048; i++) { uint32_t v = top->rootp->mlm_soc__DOT__g_ui__DOT__ui__DOT__gram[i]; fwrite(&v, 4, 1, b); }
+				uint32_t rb = top->rootp->mlm_soc__DOT__g_ui__DOT__ui__DOT__rowbg; fwrite(&rb, 4, 1, b);
+				fclose(b);
 			}
 #endif
 			if (card.errors) {

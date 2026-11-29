@@ -122,7 +122,9 @@ module mlm_vu #(
 
 	reg [15:0] i, cnt;                // element (pair) index; how many
 	wire [AW-1:0] aw = r_a[AW+1:2], bw = r_b[AW+1:2], dw = r_d[AW+1:2];
-	wire split = (r_p0 != 32'sd0);
+	// (registered with r_p0: the 32-bit test stays off the RAM address
+	// path, which ends in the write enables of all 48 RAM blocks)
+	reg split;
 	wire [15:0] half = r_n[16:1];
 
 	reg signed [33:0] ma, mb;
@@ -131,9 +133,23 @@ module mlm_vu #(
 	reg signed [31:0] smx;            // ATTSC's (signed) maximum
 	reg [31:0] ma0;
 
-	// one product a cycle, registered (S_FS): operands set at a cycle
-	// appear in mp two cycles later
-	always @(posedge clk) mp <= ma * mb;
+	// one product a cycle (S_FS): operands set at a cycle appear in mp two
+	// cycles later. The four 17 x 17 partial products are registered as
+	// they leave the DSP blocks and summed where mp is used (one 34 x 34
+	// product in a cycle was the CPU clock's longest path)
+	wire signed [17:0] ma_l = {1'b0, ma[16:0]}, mb_l = {1'b0, mb[16:0]};
+	wire signed [17:0] ma_h = $signed(ma[33:17]), mb_h = $signed(mb[33:17]);
+	reg signed [35:0] mpp_ll, mpp_lh, mpp_hl, mpp_hh;
+	always @(posedge clk) begin
+		mpp_ll <= ma_l * mb_l;
+		mpp_lh <= ma_l * mb_h;
+		mpp_hl <= ma_h * mb_l;
+		mpp_hh <= ma_h * mb_h;
+	end
+	always @(*) mp = ($signed({{32{mpp_hh[35]}}, mpp_hh}) <<< 34) +
+	                 ($signed({{32{mpp_lh[35]}}, mpp_lh}) <<< 17) +
+	                 ($signed({{32{mpp_hl[35]}}, mpp_hl}) <<< 17) +
+	                 $signed({{32{mpp_ll[35]}}, mpp_ll});
 
 	// Streamed: SCALE15, RSHR, MULSHR30 an element every two cycles
 	// (read A[j], then a write), SQMUL every three (A[j], B[j/2], a
@@ -390,6 +406,7 @@ module mlm_vu #(
 				4'h3: begin r_n <= bus_wdat; bus_ack <= 1'b1; end
 				4'h4: begin
 					r_p0 <= bus_wdat;
+					split <= bus_wdat != 32'd0;
 					s0 <= ($signed(bus_wdat) > 32'sd40) ? 8'sd40 : ($signed(bus_wdat) < -32'sd40) ? -8'sd40 : bus_wdat[7:0];
 					bus_ack <= 1'b1;
 				end

@@ -11,6 +11,12 @@
 
 #define MAIN_BASE   0x40000000u
 #define MAIN_SIZE   (512u << 20)
+/* main memory's top 4 MB are the firmware's: from FW_SCRATCH the glyph
+ * cache's bookkeeping (200 KB) and the prompt's token buffers (FW_TOKS),
+ * from 0x1ff00000 the SD card's buffers; models and their caches end
+ * below FW_SCRATCH */
+#define FW_SCRATCH  0x1fc00000u
+#define FW_TOKS     (FW_SCRATCH + 0x40000u)
 
 #define LED         REG(0x70000000)
 #define SYS_ID      REG(0x70000004)

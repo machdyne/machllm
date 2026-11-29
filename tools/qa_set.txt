@@ -1,0 +1,16 @@
+What is the capital of Australia?
+Who wrote the novel "Pride and Prejudice"?
+What is the chemical symbol for gold, and what is its atomic number?
+Why is the sky blue? Answer in two sentences.
+What is the boiling point of water at sea level in Fahrenheit?
+A train leaves at 9:40 and arrives at 11:15. How long is the journey?
+If I have 3 apples and buy 2 bags of 4 apples each, how many apples do I have?
+Is 91 a prime number? Explain briefly.
+List three fruits that are red, as a numbered list.
+Rewrite this sentence in the passive voice: "The cat chased the mouse."
+Write a Python function that returns the factorial of n.
+中国最长的河流是哪一条？
+日本の首都はどこですか？
+한국의 수도는 어디입니까?
+Какая самая высокая гора в мире?
+Ποια είναι η πρωτεύουσα της Ελλάδας;

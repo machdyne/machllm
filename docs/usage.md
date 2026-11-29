@@ -59,7 +59,7 @@ The model the system is built for (1-bit weights; see
 ~248 MB file) once, on a PC:
 
 ```
-python3 tools/mlm_convert.py gguf Bonsai-1.7B-Q1_0.gguf build/models/bonsai.mlm   # 230 MB, a few minutes
+python3 tools/mlm_convert.py gguf Bonsai-1.7B-Q1_0.gguf build/models/bonsai.mlm   # 244 MB, a few minutes
 ref/mlm_run build/models/bonsai.mlm -i "The capital of France is" -n 16          # the same arithmetic on the PC
 tools/mkcard.sh /media/you/CARD build/models/bonsai.mlm                            # -> BONSAI.MLM
 ```
@@ -176,6 +176,7 @@ a generation.
 | `:gap N` | DDR3 stream fallback: N idle cycles per burst (see below) |
 | `:v` | per token: cycles, engine cycles, the stack's peak use (and the time per section of the model in a `PROFILE=1` firmware) |
 | `:a` | type-ahead on/off (reading the question while it is typed; on by default) |
+| `:vocab all\|auto` | the output head: every token, or (auto, the default) the core vocabulary until a question needs Chinese, Japanese, Korean, Cyrillic or Greek ([models.md](models.md)) |
 | `:s` | self-tests: the engine against the CPU's own computation on the loaded model's rows, and the GLU unit against the CPU |
 | `:o` | CPU/engine overlap on/off: off makes every engine run finish before the CPU goes on (debugging, measurements) |
 | `:g` | SwiGLU in the engine's GLU unit (default) or on the CPU (debugging) |

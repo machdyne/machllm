@@ -36,6 +36,20 @@
 #define ENG_GROUP   128
 #define ENG_CHUNK   72      /* bytes in a chunk of four groups */
 #define ENG_CHUNK8  136     /* the same at 8 bits (groups of 32) */
+#define ENG_CHUNK2  136     /* the same ternary (groups of 128, 2 bits) */
+
+/* qbits 2, ternary weights (Ternary Bonsai, GGUF Q2_0): groups of 128
+ * with one 16-bit multiplier each, as at 1 bit, but each weight a 2-bit
+ * code c (0, 1, 2: -m, 0, +m; 3 unused), four a byte from bit 0 (the
+ * GGUF order), 32 bytes a group: chunks of four groups are the u64 of
+ * multipliers then 4 x 32 bytes (17 words, as at 8 bits). Per block b of
+ * 32 weights (one 64-bit word), S_b = sum (c - 1) q, and as at 1 bit
+ *
+ *   acc += (S_b * m_g) << (15 - d_b)
+ *
+ * (the engine sums each q twice, as two 1-bit lanes: c 0 -> (-q, -q),
+ * 1 -> (+q, -q), 2 -> (+q, +q), so 2 S_b, and shifts one less). */
+static inline uint32_t eng_chunk_bytes(uint32_t qbits) { return qbits == 1 ? ENG_CHUNK : 136; }
 
 static inline uint32_t eng_row_bytes(uint32_t groups)
 {
@@ -59,6 +73,28 @@ static inline void eng_dot_spec(const uint8_t *m, const int8_t *xq, const uint8_
 				int64_t sm = 0;
 				for (int k = 0; k < 32; k++) sm += (int32_t)d[k] * xq[g * 32 + k];
 				acc += (int64_t)((uint64_t)sm << (15 - (xd[g] & 15)));
+			}
+			out[r] = acc;
+		}
+		return;
+	}
+	if (qbits == 2) {
+		for (uint32_t r = 0; r < rows; r++) {
+			const uint8_t *p = m + addr + r * stride;
+			int64_t acc = 0;
+			for (uint32_t g = 0; g < groups; g++) {
+				const uint8_t *hdr = p + (g / 4) * ENG_CHUNK2;
+				int64_t mg = (int64_t)((uint32_t)hdr[2 * (g & 3)] | ((uint32_t)hdr[2 * (g & 3) + 1] << 8));
+				const uint8_t *d = hdr + 8 + (g & 3) * 32;
+				for (int b = 0; b < 4; b++) {
+					int32_t s = 0;
+					for (int k = 0; k < 32; k++) {
+						int j = 32 * b + k;
+						int c = (d[j >> 2] >> (2 * (j & 3))) & 3;
+						s += (c - 1) * xq[g * 128 + j];
+					}
+					acc += (int64_t)((uint64_t)((int64_t)s * mg) << (15 - (xd[g * 4 + b] & 15)));
+				}
 			}
 			out[r] = acc;
 		}

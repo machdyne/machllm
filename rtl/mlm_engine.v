@@ -207,11 +207,12 @@ module mlm_engine #(
 	// ---------------------------------------------------------------
 	// OUT memory: 4096 x 64
 
-	reg [63:0] out_mem [0:8191];
+	// (32 slices of 2 bits: each 8192 x 2 is one block RAM in its 8192 x 2
+	// mode, so a read is one block's output, with no multiplexer over 32)
 	reg out_we;
 	reg [12:0] out_waddr;
 	reg [63:0] out_wdata;
-	reg [63:0] out_q;
+	wire [63:0] out_q;
 	reg r_obank, run_bank;
 	// CPU read address: OUT bank 0 0x08000, bank 1 0x18000 (8 bytes a
 	// row); OUT32 bank 0 0x10000, bank 1 0x14000 (4 bytes a row)
@@ -234,10 +235,16 @@ module mlm_engine #(
 	reg [10:0] co_k1, co_k1b, co_k2;
 	reg [63:0] co_q, co_sum;
 	wire [12:0] o_ra = co_on ? co_ra : glu_on ? glu_raddr : out_raddr;
-	always @(posedge clk) begin
-		if (o_we) out_mem[o_wa] <= o_wd;
-		out_q <= out_mem[o_ra];
-	end
+	genvar go;
+	generate for (go = 0; go < 32; go = go + 1) begin : os
+		reg [1:0] m [0:8191];
+		reg [1:0] q;
+		always @(posedge clk) begin
+			if (o_we) m[o_wa] <= o_wd[2*go +: 2];
+			q <= m[o_ra];
+		end
+		assign out_q[2*go +: 2] = q;
+	end endgenerate
 
 	// ---------------------------------------------------------------
 	// bus
@@ -297,8 +304,9 @@ module mlm_engine #(
 	reg [3:0] t1_off, t2_off, t3_off, a_off;
 	reg p2_t1, p2_t2, p2_t3;          // the tag is pass 2's
 	reg [31:0] mx, mxb;               // pass 1: this block's max so far, a block's
-	reg bd, bd2;
-	reg [6:0] bd_b, bd2_b;
+	reg bd, bd2, bd3;
+	reg [6:0] bd_b, bd2_b, bd3_b;
+	reg [5:0] pk_blr;                 // the block maximum's bit length (bd2)
 	reg [4:0] pk_sbr;
 	wire [11:0] pk_last = {pk_nb, 5'd0} - 12'd1;
 	// bit length as a balanced tree (a priority chain is a long path)
@@ -359,7 +367,7 @@ module mlm_engine #(
 			end
 			if (pk_i == pk_last) begin
 				pk_ph <= pk_ph + 3'd1;
-				pk_dr <= 4'd8;
+				pk_dr <= 4'd9;             // (the block's s_b takes two steps: bd2, bd3)
 				pk_bn <= 7'd0;             // pass 2's first block
 			end else pk_i <= pk_i + 12'd1;
 		end
@@ -374,8 +382,8 @@ module mlm_engine #(
 		default: pk_ph <= 3'd0;
 		endcase
 		// pass 1's end of a block: s_b into the table, s the largest
-		if (bd2) begin
-			pk_bx[bd2_b] <= pk_sbr;
+		if (bd3) begin
+			pk_bx[bd3_b] <= pk_sbr;
 			if ({1'b0, pk_sbr} > pk_s) pk_s <= {1'b0, pk_sbr};
 		end
 	end
@@ -403,14 +411,22 @@ module mlm_engine #(
 	always @(posedge clk) begin
 		bd <= 1'b0;
 		bd2 <= 1'b0;
+		bd3 <= 1'b0;
 		if (a_v && !p2_a) begin
 			mx <= mx_new;
 			if (a_k == 5'd31) begin bd <= !rst; bd_b <= a_b; mxb <= mx_new; end
 		end
+		// s_b in two steps (the bit length, then the subtraction): a
+		// block ends at most once in 32 cycles
 		if (bd) begin
 			bd2 <= !rst;
 			bd2_b <= bd_b;
-			pk_sbr <= (pk_bl32(mxb) > 6'd7) ? pk_bl32(mxb) - 6'd7 : 5'd0;
+			pk_blr <= pk_bl32(mxb);
+		end
+		if (bd2) begin
+			bd3 <= !rst;
+			bd3_b <= bd2_b;
+			pk_sbr <= (pk_blr > 6'd7) ? pk_blr - 6'd7 : 5'd0;
 		end
 	end
 	// pass 2: round, then clamp, then four bytes to a word
@@ -898,19 +914,16 @@ module mlm_engine #(
 	// (stage 2 selects them; DSPs give the products in stage 5); stage
 	// 6 sums them, the group's sum accumulates over its 4 words.
 
-	reg signed [7:0] w8 [0:7];
-	reg signed [7:0] q8 [0:7];
+	// (the operands go straight into the multipliers' input registers,
+	// and the products take a second register: the DSP blocks sit far
+	// from the rest, and each long route gets a cycle of its own; the
+	// latency is as with a separate operand stage)
 	wire [63:0] xsel8 = xr3[64*s3_sub +: 64];
-	always @(posedge clk) begin
-		for (k = 0; k < 8; k = k + 1) begin
-			w8[k] <= s3_word[8*k +: 8];
-			q8[k] <= xsel8[8*k +: 8];
-		end
-	end
 	wire signed [35:0] p8 [0:7];
 	genvar gm;
 	generate for (gm = 0; gm < 8; gm = gm + 1) begin : m8
-		mlm_mul18s mu (.clk(clk), .a({{10{w8[gm][7]}}, w8[gm]}), .b({{10{q8[gm][7]}}, q8[gm]}), .p(p8[gm]));
+		wire [7:0] w8 = s3_word[8*gm +: 8], q8 = xsel8[8*gm +: 8];
+		mlm_mul18s #(.PI(1), .PO(2)) mu (.clk(clk), .a({{10{w8[7]}}, w8}), .b({{10{q8[7]}}, q8}), .p(p8[gm]));
 	end endgenerate
 	reg signed [18:0] ps8a, ps8b;    // the products in two fours (stage 7)
 	always @(posedge clk) begin
@@ -943,8 +956,8 @@ module mlm_engine #(
 	always @(posedge clk) begin s4_word <= s3_word; s5_word <= s4_word; s6_word <= s5_word; end
 	// stage 7: sa5, sb5 and m6; the products in stage 9
 	wire signed [35:0] pa8, pb8;
-	mlm_mul18s mua (.clk(clk), .a({{4{sa5[13]}}, sa5}), .b({2'b00, m6}), .p(pa8));
-	mlm_mul18s mub (.clk(clk), .a({{4{sb5[13]}}, sb5}), .b({2'b00, m6}), .p(pb8));
+	mlm_mul18s #(.PI(0), .PO(2)) mua (.clk(clk), .a({{4{sa5[13]}}, sa5}), .b({2'b00, m6}), .p(pa8));
+	mlm_mul18s #(.PI(0), .PO(2)) mub (.clk(clk), .a({{4{sb5[13]}}, sb5}), .b({2'b00, m6}), .p(pb8));
 
 	// ---------------------------------------------------------------
 	// stage 8: each term shifted by 15 - d; stage 9: the word's total
@@ -1152,8 +1165,9 @@ module mlm_engine #(
 	// multiplier cascade is too slow for 100 MHz), two cycles after the
 	// operands
 	reg signed [31:0] pm1, pm2;
-	// the six 16 x 16 products, each in a DSP block with its own input
-	// and output registers (mlm_mul16r: two cycles); the S states wait
+	// the six 16 x 16 products, each in a DSP block (mlm_mul16r: two
+	// cycles, the operands from the registers here, two product
+	// registers: the DSP blocks are far away); the S states wait
 	// three cycles for pm1/pm2. u1b = {15'd0, gsig}: its high half is
 	// gsig[16] alone.
 	wire [31:0] m1a, m1b, m1c, m2a, m2b, m2c;
@@ -1161,12 +1175,12 @@ module mlm_engine #(
 	// pass 1's g >> 15, carried to stage 14 (the pipelined GLU, below)
 	reg signed [31:0] g15c [6:14];
 	wire signed [31:0] g15c14 = g15c[14];
-	mlm_mul16r mu1a (.clk(clk), .a(g15c14[15:0]),  .b(gsig[15:0]),          .p(m1a));
-	mlm_mul16r mu1b (.clk(clk), .a(g15c14[31:16]), .b(gsig[15:0]),          .p(m1b));
-	mlm_mul16r mu1c (.clk(clk), .a(g15c14[15:0]),  .b({15'd0, gsig[16]}),   .p(m1c));
-	mlm_mul16r mu2a (.clk(clk), .a(gsp[15:0]),   .b(gu[15:0]),            .p(m2a));
-	mlm_mul16r mu2b (.clk(clk), .a(gsp[31:16]),  .b(gu[15:0]),            .p(m2b));
-	mlm_mul16r mu2c (.clk(clk), .a(gsp[15:0]),   .b(gu[31:16]),           .p(m2c));
+	mlm_mul16r #(.PI(0), .PO(2)) mu1a (.clk(clk), .a(g15c14[15:0]),  .b(gsig[15:0]),          .p(m1a));
+	mlm_mul16r #(.PI(0), .PO(2)) mu1b (.clk(clk), .a(g15c14[31:16]), .b(gsig[15:0]),          .p(m1b));
+	mlm_mul16r #(.PI(0), .PO(2)) mu1c (.clk(clk), .a(g15c14[15:0]),  .b({15'd0, gsig[16]}),   .p(m1c));
+	mlm_mul16r #(.PI(0), .PO(2)) mu2a (.clk(clk), .a(gsp[15:0]),   .b(gu[15:0]),            .p(m2a));
+	mlm_mul16r #(.PI(0), .PO(2)) mu2b (.clk(clk), .a(gsp[31:16]),  .b(gu[15:0]),            .p(m2b));
+	mlm_mul16r #(.PI(0), .PO(2)) mu2c (.clk(clk), .a(gsp[15:0]),   .b(gu[31:16]),           .p(m2c));
 	always @(posedge clk) begin
 		pm1 <= m1a + ((m1b + m1c) << 16);
 		pm2 <= m2a + ((m2b + m2c) << 16);
@@ -1233,7 +1247,19 @@ module mlm_engine #(
 
 	// pass 1's arithmetic, on the stage's own values
 	wire signed [16:0] p1_tdiff = $signed({1'b0, t1r}) - $signed({1'b0, t0r});
-	wire signed [31:0] p1_tm = tdr * $signed({1'b0, gf8[11]});
+	// (t1 - t0) gf as t1 gf - t0 gf, the same integer: two DSP blocks take
+	// t1r and t0r in stage 10 and keep their products beside them, stage
+	// 11 subtracts (one DSP after tdr was one route too long)
+	// (with operand registers of their own, t1m t0m gfm, which feed only
+	// the DSP blocks and so can sit beside them)
+	reg [25:0] tg1, tg0;
+	reg [15:0] t1m, t0m;
+	reg [9:0] gfm;
+	always @(posedge clk) begin
+		tg1 <= t1m * gfm;
+		tg0 <= t0m * gfm;
+	end
+	wire signed [31:0] p1_tm = $signed({6'd0, tg1}) - $signed({6'd0, tg0});
 	wire [31:0] p1_tint = {16'd0, t0c[12]} + (tm >> 10);
 	wire [31:0] p1_sig = gneg6[13] ? (32'd65537 - gsv) : (gsv + 32'd1);
 	// pass 3: the block's shift and offset at its first element
@@ -1349,7 +1375,8 @@ module mlm_engine #(
 			for (gk = 9; gk <= 10; gk = gk + 1) ga8[gk] <= ga8[gk - 1];
 			for (gk = 9; gk <= 11; gk = gk + 1) gf8[gk] <= gf8[gk - 1];
 			// 8: the table reads tj (t0, t1 in 9)
-			if (p1v[9]) begin t0r <= t0; t1r <= t1; end            // 9
+			if (p1v[9]) begin t0r <= t0; t1r <= t1; t0m <= t0; t1m <= t1; end   // 9
+			gfm <= gf8[9];                 // (gf8[10] from the next edge)
 			if (p1v[10]) begin                                     // 10
 				tdr <= p1_tdiff;
 				ga_big11[11] <= (ga8[10] >= (32'd16 << 16));

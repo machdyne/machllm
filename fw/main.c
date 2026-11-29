@@ -145,7 +145,7 @@ static uint64_t cycles(void)
 /* platform: memory, engine, SD                                     */
 
 uint8_t *plat_mem(void) { return (uint8_t *)MAIN_BASE; }
-uint32_t plat_mem_size(void) { return MAIN_SIZE; }
+uint32_t plat_mem_size(void) { return FW_SCRATCH; }
 volatile uint32_t *plat_eng_x(void) { return (volatile uint32_t *)ENG_BASE; }
 volatile uint32_t *plat_eng_xd(void) { return (volatile uint32_t *)(ENG_BASE + 0x1000); }
 
@@ -786,6 +786,15 @@ static int list_cb(void *ctx, const char *n, uint32_t c, uint32_t sz)
 
 static mlm_ctx_t M;
 static int model_ok;
+/* the image's glyph table to the screen (an image without one, or one
+ * that does not fit in it: none) */
+static void model_glyphs(void)
+{
+	const mlm_header_t *h = M.hdr;
+	uint32_t n = h->glyph_n;
+	if (!h->glyph_off || (uint64_t)h->glyph_off + 4 + 8ull * n > h->file_size) n = 0;
+	ui_glyphs(n ? plat_mem() + h->glyph_off : 0, n, plat_mem() + FW_SCRATCH);
+}
 static uint32_t ctx_len = 512;
 static uint32_t sd_div = SD_FAST_DIV;   /* :sdclk N: SCK = SYS_MHZ / SD_PERIOD(N) */
 
@@ -838,6 +847,7 @@ COLD static int load_model(int k)
 	puts_(", heads "); put_dec(h->n_heads); plat_putc('/'); put_dec(h->n_kv_heads);
 	puts_(", vocab "); put_dec(h->vocab); puts_(", context "); put_dec(M.ctx); puts_("\n");
 	selftest();
+	model_glyphs();
 	return 1;
 }
 
@@ -880,7 +890,9 @@ static void put_tok(uint32_t prev, uint32_t tok)
 	for (uint32_t i = 0; s && i < len; i++) { text_out(s[i]); ui_out(s[i]); }
 }
 
-static uint32_t toks[600];         /* a 511-character line plus the chat template */
+/* a 511-character line plus the chat template: in main memory (the
+ * block RAM is the stack's) */
+#define toks ((uint32_t *)(plat_mem() + FW_TOKS))
 static uint32_t max_new = 256;
 /* thinking (Qwen3's thinking mode): the model reasons between <think>
  * and </think> before it answers; after think_budget tokens of it,
@@ -906,8 +918,8 @@ static void toggle_think(void)
  * agrees (mlm_rewind forgets the rest), so the answer is exactly what
  * it would be without any of this. */
 #define PF_MAX 128
-static uint32_t pf_tok[PF_MAX];
-static uint16_t pf_end[PF_MAX];
+#define pf_tok ((uint32_t *)(plat_mem() + FW_TOKS + 4096))   /* (main memory, as toks) */
+#define pf_end ((uint16_t *)(plat_mem() + FW_TOKS + 8192))
 static int pf_n, pf_done, pf_pre;
 static uint32_t pf_base;
 /* a pause in typing: the whole line as if Enter came now, the template's
@@ -1006,11 +1018,53 @@ static int chat_prompt(const char *line, uint32_t *t, int max)
 	return n;
 }
 
+/* The output head: by default only the image's core vocabulary
+ * (English, Latin, symbols, emoji: hdr->vocab_core rows, as few as the
+ * screen needed before it showed more); the whole vocabulary (Chinese,
+ * Japanese, Korean, Cyrillic, Greek too) for the rest of a conversation
+ * whose question has such a character or names such a language.
+ * :vocab all|auto */
+static int vocab_all, ext_on;
+static int is_ext(uint32_t cp)
+{
+	return (cp >= 0x370 && cp < 0x530) || (cp >= 0x1f00 && cp < 0x2000) ||
+	       (cp >= 0x2e80 && cp < 0xa000) || (cp >= 0xac00 && cp < 0xd7b0) ||
+	       (cp >= 0xf900 && cp < 0xfb00) || (cp >= 0xff00 && cp < 0xfff0);
+}
+static int ext_need(const char *s)
+{
+	static const char *const names[] = {
+		"chinese", "mandarin", "cantonese", "japanese", "korean", "russian",
+		"ukrainian", "belarusian", "bulgarian", "serbian", "macedonian", "kazakh",
+		"mongolian", "greek", "cyrillic", "kanji", "hanzi", "pinyin", "hiragana",
+		"katakana", "hangul", 0 };
+	for (const uint8_t *p = (const uint8_t *)s; *p; ) {
+		uint32_t cp = *p++;
+		if (cp >= 0xc0) {
+			int k = cp >= 0xf0 ? 3 : cp >= 0xe0 ? 2 : 1;
+			cp &= 0x3f >> k;
+			while (k-- && (*p & 0xc0) == 0x80) cp = (cp << 6) | (*p++ & 0x3f);
+			if (is_ext(cp)) return 1;
+		}
+	}
+	for (int i = 0; names[i]; i++)
+		for (const char *p = s; *p; p++) {
+			int k = 0;
+			while (names[i][k] && (p[k] | 0x20) == names[i][k]) k++;
+			if (!names[i][k]) return 1;
+		}
+	return 0;
+}
+
 COLD static void generate(const char *line)
 {
 	col = wcols = wlen = 0;
 	const mlm_header_t *h = M.hdr;
 	int qwen = (h->flags & MLM_F_CHAT_QWEN) != 0;
+	/* a new conversation starts in the core vocabulary */
+	if ((pf_done ? pf_base : M.pos) == 0) ext_on = 0;
+	if (ext_need(line)) ext_on = 1;
+	M.head_rows = (vocab_all || ext_on) ? 0 : h->vocab_core;
 	int n = 0, skip = 0;
 	if (!qwen) {
 		mlm_init(&M, ctx_len);          /* stories: each prompt starts over */
@@ -1147,7 +1201,7 @@ static uint32_t atou(const char *s) { uint32_t v = 0; while (*s >= '0' && *s <= 
 static void help(void)
 {
 	puts_(":models  :load N  :ctx N  :temp T (x100, 0 = greedy)  :n N (max new tokens)\n"
-	      ":reset (forget the conversation)  :bw (bandwidth)  :gap N (DDR3 fallback)  :v (timing per token)\n:s (engine self-test)  :sd (card again, after re-inserting it)  :rd N (dump card sector N)  :sdclk N (SD clock = CPU/(2(N+1)); +128: CPU/(2N+1))  :w N (wrap at N columns, 0 = off)\n:o / :g / :u / :k / :a (engine overlap / GLU unit / vector unit / read line / type-ahead on-off, for debugging)  :quit (back to machboot)  :think [N] (reasoning before answering, N tokens at most)  :help\n");
+	      ":reset (forget the conversation)  :bw (bandwidth)  :gap N (DDR3 fallback)  :v (timing per token)\n:s (engine self-test)  :sd (card again, after re-inserting it)  :rd N (dump card sector N)  :sdclk N (SD clock = CPU/(2(N+1)); +128: CPU/(2N+1))  :w N (wrap at N columns, 0 = off)\n:o / :g / :u / :k / :a (engine overlap / GLU unit / vector unit / read line / type-ahead on-off, for debugging)  :vocab all|auto (the output head: every token, or the core until a question needs more)  :quit (back to machboot)  :think [N] (reasoning before answering, N tokens at most)  :help\n");
 }
 
 /* sector n of the card: the read's result and its first 64 bytes plus
@@ -1288,7 +1342,7 @@ COLD int main(void)
 		 * simulation's backdoor) */
 		puts_("using the model image already in memory\n");
 		model_ok = mlm_init(&M, ctx_len) == 0;
-		if (model_ok) selftest();
+		if (model_ok) { selftest(); model_glyphs(); }
 	}
 	M.temp_q8 = 128;                    /* Bonsai's recommended sampling: */
 	M.topp_q16 = 55706;                 /* temperature 0.5, top-p 0.85, top-k 20 */
@@ -1385,6 +1439,11 @@ COLD int main(void)
 				puts_(mlm_vu ? "vector loops in the vector unit\n" : "vector loops on the CPU\n");
 			} else if (line[1] == 'e' && !line[2]) {
 				engdiag();
+			} else if (line[1] == 'v' && line[2] == 'o') {
+				/* :vocab all | auto */
+				if (line[6] == ' ' && line[7] == 'a' && line[8] == 'l') vocab_all = 1;
+				else if (line[6] == ' ' && line[7] == 'a') vocab_all = 0;
+				puts_(vocab_all ? "vocabulary: all\n" : "vocabulary: auto (the core, all when a question needs it)\n");
 			} else if (line[1] == 'a' && !line[2]) {
 				typeahead = !typeahead;
 				puts_(typeahead ? "type-ahead on\n" : "type-ahead off\n");

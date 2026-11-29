@@ -22,6 +22,7 @@
 
 import argparse, json, math, os, struct, sys
 import numpy as np
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 MAGIC, VERSION, ARCH_LLAMA = 0x4d4c4c4d, 1, 1
 F_QK_NORM, F_TIED, F_BOS, F_CHAT_QWEN, F_ROPE_HALF, F_TOK_BPE = 1, 2, 4, 8, 16, 32
@@ -86,6 +87,40 @@ def import_q1_0(d, bits):
     m, e = scales_to_m(np.maximum(d, 1e-12))
     return pack1(m, bits, e)
 
+def pack2(m, q, e):
+    """ternary: multipliers m [rows, G] (uint16) and codes q uint8 [rows,
+    G*128] (0, 1, 2: -1, 0, +1) -> (bytes [rows, stride], exp, groups,
+    stride). Chunks of up to four groups: the u64 of four multipliers,
+    then the groups' codes, 32 bytes each, four a byte from bit 0."""
+    rows, G = m.shape
+    c = q.reshape(rows, G, GROUP // 4, 4).astype(np.uint8)
+    pb = c[..., 0] | (c[..., 1] << 2) | (c[..., 2] << 4) | (c[..., 3] << 6)    # [rows, G, 32]
+    parts = []
+    for k in range((G + 3) // 4):
+        g0, g1 = 4 * k, min(G, 4 * k + 4)
+        mm = np.zeros((rows, 4), np.uint16)
+        mm[:, :g1 - g0] = m[:, g0:g1]
+        parts.append(mm.view(np.uint8).reshape(rows, 8))
+        parts.append(pb[:, g0:g1, :].reshape(rows, -1))
+    data = np.concatenate(parts, 1)
+    stride = (data.shape[1] + 15) & ~15
+    if stride != data.shape[1]:
+        data = np.concatenate([data, np.zeros((rows, stride - data.shape[1]), np.uint8)], 1)
+    return np.ascontiguousarray(data), e, G, stride
+
+def import_q2_0(d, q):
+    """a GGUF Q2_0 tensor (scales [rows, G], codes [rows, cols]) -> the
+    same weights exactly, up to the multipliers' 16 bits (a negative scale
+    mirrors its group's codes: 2 - c)"""
+    d = np.asarray(d, np.float32)
+    assert int(q.max()) <= 2, 'ternary code 3'
+    neg = d < 0
+    if neg.any():
+        q = np.where(np.repeat(neg, GROUP, -1), 2 - q, q).astype(np.uint8)
+        d = np.abs(d)
+    m, e = scales_to_m(np.maximum(d, 1e-12))
+    return pack2(m, q, e)
+
 def row_bytes(groups):
     full, rem = divmod(groups, 4)
     return full * 72 + ((8 + rem * 16) if rem else 0)
@@ -121,13 +156,16 @@ class Image:
         return off
     def tensor(self, W):
         """W: float [rows, cols], or ('q1_0', scales, bits) from a GGUF"""
-        if isinstance(W, tuple):
+        qb = 1
+        if isinstance(W, tuple) and W[0] == 'q2_0':
+            data, e, G, stride = import_q2_0(W[1], W[2]); qb = 2
+        elif isinstance(W, tuple):
             data, e, G, stride = import_q1_0(W[1], W[2])
         else:
             data, e, G, stride = quantize(W)
         off = self.put(data.tobytes(), 64)
         rows = data.shape[0]
-        return struct.pack('<IIIIIiII', off, rows, G * GROUP, 1, stride, e, G, 0)
+        return struct.pack('<IIIIIiII', off, rows, G * GROUP, qb, stride, e, G, 0)
     def norm(self, g):
         q, e = norm_vec(g)
         off = self.put(q.tobytes())
@@ -196,7 +234,7 @@ def eps_pair(eps):
     e = math.floor(math.log2(eps)) - 23
     return int(round(eps / 2.0 ** e)), e
 
-def write_image(path, cfg, get, tokens, scores, findable, name):
+def write_image(path, cfg, get, tokens, scores, findable, name, glyph_block=None):
     """cfg: dict of the architecture; get(name) -> numpy array"""
     im = Image()
     dim, hid, L = cfg['dim'], cfg['hidden_dim'], cfg['n_layers']
@@ -229,6 +267,10 @@ def write_image(path, cfg, get, tokens, scores, findable, name):
         layers += lb
     sys.stderr.write('\n')
     layers_off = im.put(bytes(layers), 64)
+    glyph_off = glyph_n = 0
+    if glyph_block:
+        glyph_off = im.put(glyph_block[0], 16)
+        glyph_n = glyph_block[1]
     im.align(16)
     size = len(im.buf)
     flags = cfg['flags'] | (F_QK_NORM if cfg['qk_norm'] else 0) | (F_TIED if cfg['tied'] else 0)
@@ -239,12 +281,12 @@ def write_image(path, cfg, get, tokens, scores, findable, name):
                       layers_off, cfg['bos'], cfg['eos'], cfg['eos2'], size, name_off)
     hdr += final_norm + emb + head + struct.pack('<IIII', cfg.get('im_start', NONE), cfg.get('im_end', NONE),
                                                   cfg.get('think', NONE), cfg.get('think_end', NONE))
-    hdr += b'\0' * 56
+    hdr += struct.pack('<III', glyph_off, glyph_n, cfg.get('vocab_core', 0)) + b'\0' * 44
     im.buf[0:len(hdr)] = hdr
     with open(path, 'wb') as f:
         f.write(im.buf)
     nparam = dim * hid * 3 * L + (dim * nh * hd * 2 + dim * nkv * hd * 2) * L
-    sys.stderr.write('%s: %.1f MB, %d layers, %.1fM layer params, 1 bit\n' %
+    sys.stderr.write('%s: %.1f MB, %d layers, %.1fM layer params\n' %
                      (path, size / 1e6, L, nparam / 1e6))
 
 # ------------------------------------------------------------------
@@ -433,11 +475,11 @@ def write_dequant_l2c(path, src, cfg, get):
             f.write(requant_fast(get('head')).tobytes())
 
 # ------------------------------------------------------------------
-# GGUF (Bonsai: qwen3, Q1_0 weights, F32 norms)
+# GGUF (Bonsai: qwen3, Q1_0 weights; Ternary Bonsai: Q2_0; F32 norms)
 
 def load_gguf(path, ctx):
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from gguf_read import GGUF, GGML_Q1_0
+    from gguf_read import GGUF, GGML_Q1_0, GGML_Q2_0
     g = GGUF(path)
     M = g.meta
     arch = M.get('general.architecture')
@@ -459,6 +501,9 @@ def load_gguf(path, ctx):
         if T[t][1] == GGML_Q1_0:
             d, bits = g.q1_0(t)
             return ('q1_0', d, bits)
+        if T[t][1] == GGML_Q2_0:
+            d, q = g.q2_0(t)
+            return ('q2_0', d, q)
         return g.float(t)
     # tokenizer: GPT-2 byte-level BPE (tokens, merges, token types)
     if M.get('tokenizer.ggml.model') != 'gpt2':
@@ -509,29 +554,45 @@ def load_gguf(path, ctx):
 # the vocabulary, cut to what machllm can show
 
 def displayable(cp):
-    """characters the screen shows or will (ASCII, Latin, punctuation,
-    currency, emoji)"""
+    """characters the screen shows (tools/glyphs.py: Latin, Greek,
+    Cyrillic, Chinese, Japanese, Korean, symbols, mathematics, emoji)"""
+    import glyphs
+    return glyphs.shown(cp)
+
+def core_char(cp):
+    """the core vocabulary's characters (the head the firmware scans by
+    default): ASCII, Latin, punctuation, currency, arrows, symbols, emoji"""
     return (cp < 0x250 or 0x2000 <= cp < 0x2070 or 0x20a0 <= cp < 0x20d0
             or cp in (0x2122, 0x2212, 0x221e, 0xfe0f)
             or 0x2190 <= cp < 0x2200 or 0x2600 <= cp < 0x27c0 or 0x1f000 <= cp < 0x1fb00)
 
 def vocab_keep(cfg, tokens):
-    """the ids to keep: the specials, every single byte, every token
-    whose text is all displayable, and every token a merge needs on
-    the way to one of those (so displayable text encodes exactly as
-    with the whole vocabulary)"""
-    keep = set(cfg.get('special_ids', ()))
+    """the ids to keep, the core first: (ids, n_core). Kept: the specials,
+    every single byte, every token whose text is all displayable, and
+    every token a merge needs on the way to one of those (so such text
+    encodes exactly as with the whole vocabulary). The core is the same
+    for the core characters (core_char): the firmware's head scans only
+    it until a conversation needs the rest (Chinese, Japanese, Korean,
+    Cyrillic, Greek), so an English answer reads as few rows as before"""
+    parts = cfg.get('merge_parts', {})
+    def closure(keep):
+        todo = list(keep)
+        while todo:
+            for a, b in parts.get(todo.pop(), ()):
+                for x in (a, b):
+                    if x not in keep: keep.add(x); todo.append(x)
+        return keep
+    core, full = set(cfg.get('special_ids', ())), set(cfg.get('special_ids', ()))
     for i, t in enumerate(tokens):
-        if len(t) == 1: keep.add(i); continue
+        if len(t) == 1: core.add(i); full.add(i); continue
         try: u = t.decode('utf-8')
         except UnicodeDecodeError: continue
-        if all(displayable(ord(c)) for c in u): keep.add(i)
-    parts, todo = cfg.get('merge_parts', {}), list(keep)
-    while todo:
-        for a, b in parts.get(todo.pop(), ()):
-            for x in (a, b):
-                if x not in keep: keep.add(x); todo.append(x)
-    return sorted(keep)
+        if all(displayable(ord(c)) for c in u):
+            full.add(i)
+            if all(core_char(ord(c)) for c in u): core.add(i)
+    core = closure(core)
+    full = closure(full | core)
+    return sorted(core) + sorted(full - core), len(core)
 
 def trim_vocab(cfg, get, tokens, scores, findable, keep):
     """the model with only the ids in keep (in order), renumbered: the
@@ -564,6 +625,8 @@ def main():
     ap.add_argument('--vocab', choices=['display', 'all'], default='display',
                     help='gguf: keep only the tokens machllm can show (display, '
                     'the default; their head rows are all the engine reads) or all')
+    ap.add_argument('--no-glyphs', action='store_true',
+                    help='leave the screen\'s glyph table out of the image')
     ap.add_argument('--dequant-bin', help='llama2c only: also write the 1-bit weights '
                     'back as a float llama2.c checkpoint (to separate quantisation error '
                     'from arithmetic error)')
@@ -573,10 +636,11 @@ def main():
         cfg, get, tokens, scores, findable = load_gguf(a.inputs[0], a.ctx)
         name = a.name or os.path.splitext(os.path.basename(a.inputs[0]))[0]
         if a.vocab == 'display':
-            keep = vocab_keep(cfg, tokens)
-            sys.stderr.write('vocabulary: %d of %d tokens kept (--vocab all keeps every one)\n'
-                             % (len(keep), len(tokens)))
+            keep, n_core = vocab_keep(cfg, tokens)
+            sys.stderr.write('vocabulary: %d of %d tokens kept, the first %d the core '
+                             '(--vocab all keeps every one)\n' % (len(keep), len(tokens), n_core))
             cfg, get, tokens, scores, findable = trim_vocab(cfg, get, tokens, scores, findable, keep)
+            cfg['vocab_core'] = n_core
     elif a.kind == 'llama2c':
         cfg, get, tokens, scores, findable = load_llama2c(a.inputs[0], a.inputs[1])
         cfg['ctx'] = min(cfg['ctx'], a.ctx)
@@ -584,7 +648,14 @@ def main():
     else:
         cfg, get, tokens, scores, findable = load_hf(a.inputs[0], a.ctx)
         name = a.name or os.path.basename(os.path.normpath(a.inputs[0]))
-    write_image(out, cfg, get, tokens, scores, findable, name)
+    gb = None
+    if a.kind == 'gguf' and not a.no_glyphs:
+        # every glyph of the shown characters: also those the model spells
+        # out byte by byte, in no single token
+        import glyphs
+        gb = glyphs.table([c for c in glyphs.font() if glyphs.in_ranges(c)])
+        sys.stderr.write('glyphs: %d (%.1f MB)\n' % (gb[1], len(gb[0]) / 1e6))
+    write_image(out, cfg, get, tokens, scores, findable, name, gb)
     if a.dequant_bin:
         write_dequant_l2c(a.dequant_bin, a.inputs[0], cfg, get)
 

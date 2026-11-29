@@ -50,6 +50,9 @@ typedef struct {
 	uint32_t top_id[MLM_TOPK];
 	int64_t  top_acc[MLM_TOPK];
 	int32_t  logit_exp;     /* real logit = top_acc * 2^logit_exp */
+	/* the output head's rows to scan: 0 all (mlm_init), else the first
+	 * head_rows (the image's core vocabulary: hdr->vocab_core) */
+	uint32_t head_rows;
 	/* statistics */
 	uint32_t n_dot;
 	uint64_t dot_rows;

@@ -157,9 +157,12 @@ module mlm_soc #(
 
 	localparam WORDS = BRAM_KB * 256;
 	localparam AW = $clog2(WORDS);
-	reg [31:0] ram [0:WORDS-1];
-	initial if (INIT_FILE != "") $readmemh(INIT_FILE, ram);
-	reg [31:0] ram_q;
+	// The RAM is 16 slices of 2 bits: a 24,576 x 2 slice is exactly three
+	// block RAMs in their 8192 x 2 mode, so a read chooses among three
+	// blocks, not 24 (as one 32-bit memory of 1024 x 18 blocks did, on
+	// both ports: the CPU's loads and the memory side's reads). Each slice
+	// loads INIT_FILE.a (bits 1:0) .. .p (31:30) (tools/hexslice.py).
+	wire [31:0] ram_q;
 	reg ram_ack;
 	// the port: the CPU's, or the vector unit's while it runs (the CPU
 	// is then stalled on its access to the unit and cannot take one)
@@ -170,23 +173,14 @@ module mlm_soc #(
 	wire ram_en = vu_own || (take && t_ram);
 	wire [3:0] ram_bw = vu_own ? {4{vu_we}} : (m_we ? m_sel : 4'd0);
 	wire [31:0] ram_d = vu_own ? vu_wd : m_wdat;
-	always @(posedge clk) begin
-		ram_ack <= take && t_ram && !rst;
-		if (ram_en) begin
-			if (ram_bw[0]) ram[ram_a][7:0]   <= ram_d[7:0];
-			if (ram_bw[1]) ram[ram_a][15:8]  <= ram_d[15:8];
-			if (ram_bw[2]) ram[ram_a][23:16] <= ram_d[23:16];
-			if (ram_bw[3]) ram[ram_a][31:24] <= ram_d[31:24];
-			ram_q <= ram[ram_a];
-		end
-	end
+	always @(posedge clk) ram_ack <= take && t_ram && !rst;
 	// the second port, on the memory clock: the engine's (copy-out
 	// writes, packer reads) while it uses it, else the DMA unit's
 	wire e_pb_we, e_pb_busy, d_pb_we;
 	wire [AW-1:0] e_pb_wa, e_pb_ra, d_pb_a;
 	wire [31:0] e_pb_wd, d_pb_wd;
-	reg [31:0] pb_q0, pb_q;           // the read, then registered again (the 24-way
-	                                  // mux over the block RAMs is most of a cycle)
+	reg [31:0] pb_q;                  // the read, registered again (it was a 24-way
+	                                  // mux over the block RAMs; now 3-way)
 	// (the choice registered: the engine's busy flag rises at least two
 	// cycles before its first access, and the two never overlap)
 	reg e_pb_own;
@@ -194,11 +188,24 @@ module mlm_soc #(
 	wire [AW-1:0] pb_a = e_pb_we ? e_pb_wa : e_pb_own ? e_pb_ra : d_pb_a;
 	wire pb_we = e_pb_we || d_pb_we;
 	wire [31:0] pb_wd = e_pb_we ? e_pb_wd : d_pb_wd;
-	always @(posedge fclk) begin
-		if (pb_we) ram[pb_a] <= pb_wd;
-		pb_q0 <= ram[pb_a];
-		pb_q <= pb_q0;
-	end
+	wire [31:0] pb_qw;                // the read (the slices' qb: pb_q0 before)
+	always @(posedge fclk) pb_q <= pb_qw;
+	genvar gs;
+	generate for (gs = 0; gs < 16; gs = gs + 1) begin : rs
+		reg [1:0] m [0:WORDS-1];
+		initial if (INIT_FILE != "") $readmemh({INIT_FILE, ".", 8'd97 + gs}, m);
+		reg [1:0] qa, qb;
+		always @(posedge clk) if (ram_en) begin
+			if (ram_bw[gs / 4]) m[ram_a] <= ram_d[2*gs +: 2];
+			qa <= m[ram_a];
+		end
+		always @(posedge fclk) begin
+			if (pb_we) m[pb_a] <= pb_wd[2*gs +: 2];
+			qb <= m[pb_a];
+		end
+		assign ram_q[2*gs +: 2] = qa;
+		assign pb_qw[2*gs +: 2] = qb;
+	end endgenerate
 
 	// the vector unit (rtl/mlm_vu.v)
 	wire vu_ack, rq_vu;

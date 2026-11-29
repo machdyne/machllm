@@ -21,13 +21,18 @@
 #define UI_ROWBG  REG(0x76002004)
 #define UI_KEYS   REG(0x76002008)
 #define UI_KSTAT  REG(0x7600200c)
+#define UI_GADR   REG(0x76002010)
+#define UI_GDAT   REG(0x76002014)
 #else                                   /* tools/ui_host.c: on the PC */
-extern uint32_t host_cells[2048], host_id, host_rowbg, host_keys, host_kstat;
+extern uint32_t host_cells[2048], host_id, host_rowbg, host_keys, host_kstat, host_gadr, host_gdat;
 #define UI_CELL   host_cells
 #define UI_ID     host_id
 #define UI_ROWBG  host_rowbg
 #define UI_KEYS   host_keys
 #define UI_KSTAT  host_kstat
+#define UI_GADR   host_gadr
+extern uint32_t host_gram[2048];
+#define UI_GDAT   host_gram[host_gadr++ & 2047]
 #endif
 
 #define COLS 80
@@ -61,7 +66,9 @@ static uint64_t now(void)
 #endif
 #define MS(n) ((uint64_t)(n) * SYS_MHZ * 1000u)
 
-static void cell(int r, int c, int ch, int col) { UI_CELL[r * COLS + c] = ((uint32_t)col << 7) | (uint32_t)(ch & 127); }
+/* a cell: {colour[11:10], glyph[9:0]}; glyphs 32..127 the font's, 128..639
+ * the glyph cache's slots */
+static void cell(int r, int c, int ch, int col) { UI_CELL[r * COLS + c] = ((uint32_t)col << 10) | (uint32_t)(ch & 1023); }
 static uint32_t cell_rd(int r, int c) { return UI_CELL[r * COLS + c]; }
 static void clear_rows(int r0, int r1) { for (int i = r0 * COLS; i < (r1 + 1) * COLS; i++) UI_CELL[i] = ' '; }
 static void text(int r, int c, const char *s, int col) { while (*s && c < COLS) cell(r, c++, *s++, col); }
@@ -95,7 +102,10 @@ static void cursor(int on)
 	else if (cursor_on) cell(crow, ccol, ' ', C_TEXT);
 	cursor_on = on;
 }
-static void put(int ch)
+/* a character: ch a cell's glyph (ASCII, or a cache slot's code); c2,
+ * if not 0, the right half of a wide one (a word of its own: Chinese,
+ * Japanese and Korean text breaks between any two characters) */
+static void put2(int ch, int c2)
 {
 	if (ch == '\n') { newline(); return; }
 	if (ch == ' ') {
@@ -105,15 +115,24 @@ static void put(int ch)
 		cell(crow, ccol++, ' ', ccolour);
 		return;
 	}
+	if (c2) {
+		wstart = -1;
+		if (ccol + 2 > LEFT + WIDTH) newline();
+		cell(crow, ccol++, ch, ccolour);
+		cell(crow, ccol++, c2, ccolour);
+		return;
+	}
 	if (wstart < 0) wstart = ccol;
 	if (ccol >= LEFT + WIDTH) {
 		/* the word goes on to the next line whole, unless it is a line long */
-		int n = ccol - wstart;
-		if (wstart > LEFT && n < WIDTH) {
-			uint32_t w[WIDTH];
-			for (int i = 0; i < n; i++) { w[i] = cell_rd(crow, wstart + i); cell(crow, wstart + i, ' ', C_TEXT); }
-			newline();
-			for (int i = 0; i < n; i++) UI_CELL[crow * COLS + LEFT + i] = w[i];
+		int n = ccol - wstart, r0 = crow, w0 = wstart;
+		if (w0 > LEFT && n < WIDTH) {
+			newline();                         /* (a scroll moves the word up a row) */
+			if (crow == r0) r0--;
+			for (int i = 0; i < n; i++) {
+				UI_CELL[crow * COLS + LEFT + i] = cell_rd(r0, w0 + i);
+				cell(r0, w0 + i, ' ', C_TEXT);
+			}
 			ccol = LEFT + n;
 			wstart = LEFT;
 		} else {
@@ -123,14 +142,125 @@ static void put(int ch)
 	}
 	cell(crow, ccol++, ch, ccolour);
 }
+static void put(int ch) { put2(ch, 0); }
 static void puts_c(const char *s) { while (*s) put(*s++); }
 
-/* the model writes UTF-8: the common punctuation as ASCII, the rest '?' */
+/* ---------------------------------------------------------------- */
+/* the glyph cache: the image's glyph table (sorted by codepoint) in
+ * main memory; a character's tiles go into free slots when it is first
+ * shown. Which slot holds which glyph: two tables in main memory
+ * (g_slot: per glyph, its slots + 1; s_own: per slot, its glyph + 1),
+ * valid while the slot's bit in s_used is set. When no slot is free,
+ * every slot no cell shows is freed. */
+#define NSLOT 512
+static const uint32_t *g_tab;          /* {cp | wide << 31, tiles' offset} x g_n */
+static const uint8_t *g_base;
+static uint32_t g_n;
+static uint32_t *g_slot, *s_own;       /* in main memory (scratch) */
+static uint32_t s_used[NSLOT / 32], s_next;
+
+static void s_sweep(void);
+void ui_glyphs(const void *block, uint32_t n, void *scratch)
+{
+	g_base = (const uint8_t *)block;
+	g_tab = (const uint32_t *)(g_base + 4);
+	g_n = block ? n : 0;
+	s_own = (uint32_t *)scratch;
+	g_slot = s_own + NSLOT;
+	for (uint32_t i = 0; i < g_n; i++) g_slot[i] = 0;
+	s_next = 0;
+	s_sweep();                         /* what the screen shows stays until it goes */
+}
+static int g_find(uint32_t cp)
+{
+	uint32_t lo = 0, hi = g_n;
+	while (lo < hi) {
+		uint32_t mid = (lo + hi) / 2;
+		if ((g_tab[2 * mid] & 0x7fffffffu) < cp) lo = mid + 1; else hi = mid;
+	}
+	return lo < g_n && (g_tab[2 * lo] & 0x7fffffffu) == cp ? (int)lo : -1;
+}
+static int s_isused(uint32_t s) { return (s_used[s >> 5] >> (s & 31)) & 1; }
+static void s_mark(uint32_t s) { s_used[s >> 5] |= 1u << (s & 31); }
+static void s_sweep(void)
+{
+	for (int i = 0; i < NSLOT / 32; i++) s_used[i] = 0;
+	for (int i = 0; i < ROWS * COLS; i++) {
+		uint32_t g = UI_CELL[i] & 1023;
+		if (g >= 128) s_mark(g - 128);
+	}
+}
+/* a free slot; when none: the slots no cell shows are freed, and if
+ * the screen shows 512 tiles (a screenful of different ideographs), the
+ * conversation's oldest row with cached glyphs is blanked, until one is
+ * free (keep: the first half of a wide character, already taken) */
+static int s_alloc(int keep)
+{
+	int r = 2, swept = 0;
+	for (;;) {
+		for (int k = 0; k < NSLOT; k++) {
+			uint32_t s = (s_next + k) % NSLOT;
+			if (!s_isused(s)) { s_mark(s); s_next = s + 1; return (int)s; }
+		}
+		for (; swept; r++) {
+			if (r >= crow) return -1;
+			int hit = 0;
+			for (int c = 0; c < COLS; c++) hit |= (UI_CELL[r * COLS + c] & 1023) >= 128;
+			if (hit) { clear_rows(r, r); break; }
+		}
+		s_sweep(); swept = 1;
+		if (keep >= 0) s_mark((uint32_t)keep);
+	}
+}
+/* the cell codes of glyph gi (c2: the right half of a wide one, else 0);
+ * 0 if the cache is full of what is on the screen */
+static int g_codes(int gi, int *c2)
+{
+	uint32_t e = g_tab[2 * gi], wide = e >> 31, v = g_slot[gi];
+	uint32_t a = v & 0xffff, b = v >> 16;
+	if (a && s_isused(a - 1) && s_own[a - 1] == (uint32_t)gi + 1 &&
+	    (!wide || (b && s_isused(b - 1) && s_own[b - 1] == (uint32_t)gi + 1))) {
+		*c2 = wide ? (int)(127 + b) : 0;
+		return (int)(127 + a);
+	}
+	int t[2] = { -1, -1 };
+	for (uint32_t k = 0; k <= wide; k++) {
+		t[k] = s_alloc(k ? t[0] : -1);
+		if (t[k] < 0) return 0;
+		s_own[t[k]] = (uint32_t)gi + 1;
+		const uint32_t *src = (const uint32_t *)(g_base + g_tab[2 * gi + 1] + 16 * k);
+		UI_GADR = (uint32_t)t[k] * 4;
+		for (int w = 0; w < 4; w++) UI_GDAT = src[w];
+	}
+	g_slot[gi] = (uint32_t)(t[0] + 1) | (wide ? (uint32_t)(t[1] + 1) << 16 : 0);
+	*c2 = wide ? 128 + t[1] : 0;
+	return 128 + t[0];
+}
+/* characters drawn with no width (as tools/glyphs.py: joiners, variation
+ * selectors, skin tones, tags, combining marks) */
+static int zero_width(uint32_t cp)
+{
+	return cp == 0x200b || cp == 0x200c || cp == 0x200d || cp == 0x2060 || cp == 0xfeff ||
+	       (cp >= 0xfe00 && cp <= 0xfe0f) || (cp >= 0x1f3fb && cp <= 0x1f3ff) ||
+	       (cp >= 0xe0020 && cp <= 0xe007f) || (cp >= 0x300 && cp <= 0x36f) ||
+	       (cp >= 0x1ab0 && cp <= 0x1aff) || (cp >= 0x1dc0 && cp <= 0x1dff) ||
+	       (cp >= 0x20d0 && cp <= 0x20ff) || cp == 0x3099 || cp == 0x309a ||
+	       (cp >= 0xfe20 && cp <= 0xfe2f);
+}
+
+/* the model writes UTF-8: its glyph from the cache; without a glyph
+ * table, the common punctuation as ASCII; the rest '?' */
 static uint32_t u8_cp;
 static int u8_left;
 static void put_cp(uint32_t cp)
 {
 	if (cp < 128) { if (cp >= 32 || cp == '\n') put((int)cp); else if (cp == '\t') put(' '); return; }
+	if (zero_width(cp)) return;
+	int gi = g_n ? g_find(cp) : -1;
+	if (gi >= 0) {
+		int c2, c = g_codes(gi, &c2);
+		if (c) { put2(c, c2); return; }
+	}
 	switch (cp) {
 	case 0x2018: case 0x2019: case 0x2032: put('\''); return;
 	case 0x201c: case 0x201d: case 0x2033: put('"'); return;
@@ -362,7 +492,7 @@ int ui_keyboard(void) { return ui_on && (UI_KSTAT & 3) == 1; }
 
 int ui_init(void)
 {
-	ui_on = UI_ID == 0x55493031u;
+	ui_on = UI_ID == 0x55493032u;
 	if (!ui_on) return 0;
 	k_seq = UI_KSTAT >> 16;
 	k_prev = UI_KEYS;

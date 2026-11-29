@@ -30,7 +30,16 @@ Tensors start on 64-byte boundaries, everything else on 16.
 (norm epsilon = eps_m x 2^eps_e), `attn_scale` (1/sqrt(head_dim), Q30),
 `tok_off`/`tok_len`, `rope_off`, `layers_off`, `bos_id`, `eos_id`,
 `eos2_id`, `file_size`, `name_off`, `final_norm`, `emb`, `head`,
-`im_start_id`, `im_end_id`, `think_id`, `think_end_id`.
+`im_start_id`, `im_end_id`, `think_id`, `think_end_id`, `glyph_off`,
+`glyph_n` (the screen's glyph table, 0 for none: older images have
+zeros there), `vocab_core` (the head's first rows, the core vocabulary
+the firmware scans by default; 0: all).
+
+The glyph table (`tools/glyphs.py`): a u32 count, then that many
+entries of {u32 codepoint | wide << 31, u32 offset of its tiles from
+the table's start}, sorted by codepoint, then the tiles: 16 bytes each
+(8x16, a byte a row, the leftmost pixel the MSB), one for a narrow
+glyph, two (left, right) for a wide one.
 
 Flags:
 

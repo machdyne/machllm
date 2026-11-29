@@ -8,11 +8,12 @@
 #include <cstring>
 #include <vector>
 #include <string>
+#include "tb_glyphs.h"
 static Vmlm_ui *t;
 static void cpu_tick() { t->clk = 1; t->eval(); t->clk = 0; t->eval(); }
 static void wr(int a, unsigned v) { t->adr = a; t->wdat = v; t->we = 1; t->stb = 1; cpu_tick(); t->stb = 0; t->we = 0; cpu_tick(); }
 static unsigned rd(int a) { t->adr = a; t->we = 0; t->stb = 1; cpu_tick(); t->stb = 0; t->eval(); unsigned v = t->rdat; cpu_tick(); return v; }
-static void put(int row, int col, const char *s, int colr) { for (int i = 0; s[i]; i++) wr(4 * (row * 80 + col + i), (colr << 7) | (s[i] & 127)); }
+static void put(int row, int col, const char *s, int colr) { for (int i = 0; s[i]; i++) wr(4 * (row * 80 + col + i), (colr << 10) | (s[i] & 127)); }
 static int dec(unsigned q, int *ctl) {   // TMDS 10 -> 8 bits; -1 for a control symbol
 	*ctl = -1;
 	switch (q) { case 0x354: *ctl = 0; return -1; case 0x0ab: *ctl = 1; return -1; case 0x154: *ctl = 2; return -1; case 0x2ab: *ctl = 3; return -1; }
@@ -30,13 +31,33 @@ int main(int argc, char **argv) {
 	put(2, 1, "You:", 1); put(3, 1, "How do I bake a pumpkin pie?", 1);
 	put(5, 1, "machllm:", 2); put(6, 1, "Here is a simple way to bake a pumpkin pie. 0123456789 !@#$%^&*()", 0);
 	put(7, 1, "ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz {}[]<>~", 0);
-	put(23, 1, "> type here", 2); wr(4 * (23 * 80 + 13), 127 | (0 << 7));
+	// the glyph cache: Unifont tiles into slots, cells pointing at them
+	// (a wide character: two slots, two cells)
+	{
+		int slot = 0, col = 1;
+		for (auto &g : tb_glyphs) {
+			for (int k = 0; k < g.n; k++) {
+				wr(0x2010, slot * 4);
+				for (int w = 0; w < 4; w++)
+					wr(0x2014, g.t[k][4 * w] | g.t[k][4 * w + 1] << 8 | g.t[k][4 * w + 2] << 16 | (unsigned)g.t[k][4 * w + 3] << 24);
+				wr(4 * (9 * 80 + col), (0 << 10) | (128 + slot));
+				slot++; col++;
+			}
+			col++;
+		}
+		// slot 511 (the last): a tile of every other row, in the accent colour
+		wr(0x2010, 511 * 4);
+		for (int w = 0; w < 4; w++) wr(0x2014, 0x00ff00ffu);
+		wr(4 * (9 * 80 + 60), (2 << 10) | 639);
+	}
+	put(23, 1, "> type here", 2); wr(4 * (23 * 80 + 13), 127 | (0 << 10));
 	put(24, 1, "Writing...  (Esc stops)", 3);
 	put(0, 79, "#", 0); put(24, 79, "#", 0);
 	wr(0x2004, (1 << 23) | (1 << 24));
 	int bad = 0;
-	if (rd(0x2000) != 0x55493031) { printf("ID wrong\n"); bad++; }
-	if ((rd(4 * (3 * 80 + 1)) & 0x1ff) != ((1 << 7) | 'H')) { printf("cell read-back wrong\n"); bad++; }
+	if (rd(0x2000) != 0x55493032) { printf("ID wrong\n"); bad++; }
+	if ((rd(4 * (3 * 80 + 1)) & 0xfff) != ((1 << 10) | 'H')) { printf("cell read-back wrong\n"); bad++; }
+	if (rd(4 * (9 * 80 + 60)) != ((2 << 10) | 639)) { printf("slot cell read-back wrong\n"); bad++; }
 	if (rd(0x2004) != ((1u << 23) | (1u << 24))) { printf("ROWBG read-back wrong\n"); bad++; }
 	// two frames of pixels; decode the second
 	std::vector<unsigned char> img(640 * 480 * 3, 0);

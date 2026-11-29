@@ -151,6 +151,15 @@ module mlm_dma #(
 	reg [1:0] c_byte;                 // COL: the byte of the RAM word
 	reg [31:0] c_srcb;                // COL: RAM byte address of this byte
 	reg pv1, pv2, pv3;                // a RAM read in flight (data with pv3)
+	// the row's and the outer loop's last step, registered: k_in and o_out
+	// change at least three cycles before these are used (state 3, after
+	// 0, 1, 2 or after 4, 0, 1, 2), and the 32-bit comparisons stay off the
+	// address registers' enables
+	reg k_last, o_last;
+	always @(posedge clk) begin
+		k_last <= k_in + 32'd1 == r_n;
+		o_last <= o_out + 32'd1 == r_outer;
+	end
 	reg [1:0] pk1, pk2, pk3;
 	assign wb_want = (op == 2'd3);
 
@@ -243,11 +252,11 @@ module mlm_dma #(
 				end else if (wq_ready) begin
 					wq_valid <= 1'b0;
 					wst <= 3'd0;
-					if (k_in + 32'd1 == r_n) begin
+					if (k_last) begin
 						k_in <= 32'd0;
 						o_base <= o_base + r_ostride[ADDR_BITS-1:0];
 						o_out <= o_out + 32'd1;
-						if (o_out + 32'd1 == r_outer) op <= 2'd0;
+						if (o_last) op <= 2'd0;
 					end else k_in <= k_in + 32'd1;
 				end
 				default: wst <= 3'd0;
@@ -270,12 +279,12 @@ module mlm_dma #(
 					wb_req <= 1'b0;
 					wst <= 3'd4;
 					c_srcb <= c_srcb + 32'd1;
-					if (k_in + 32'd1 == r_n) begin
+					if (k_last) begin
 						k_in <= 32'd0;
 						o_base <= o_base + r_ostride[ADDR_BITS-1:0];
 						c_adr <= o_base + r_ostride[ADDR_BITS-1:0];
 						o_out <= o_out + 32'd1;
-						if (o_out + 32'd1 == r_outer) op <= 2'd0;
+						if (o_last) op <= 2'd0;
 					end else begin
 						k_in <= k_in + 32'd1;
 						c_adr <= c_adr + r_stride[ADDR_BITS-1:0];

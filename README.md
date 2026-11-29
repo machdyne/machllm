@@ -46,14 +46,22 @@ Measured on a Sergei ML2:
 | reading the prompt | 22.7M cycles = 0.42 s a token (no output head); with type-ahead only what is left after Enter (none after a pause) |
 | firmware stack | peak 1,060 of 2,400 bytes |
 
+(Measured with the 230 MB image of the earlier, narrower vocabulary.
+Today's 244 MB image also keeps the Chinese, Japanese, Korean, Greek and
+Cyrillic tokens and carries the glyph table, ~28 s to load; the firmware
+reads their head rows only in conversations that need them, so English
+answers read as much as before.)
+
 The firmware and the PC reference compute the same integer arithmetic,
 and every simulation (`docs/testing.md`) is bit-exact against it.
 
 The design moves the bulk data on the memory clock (the RAM's second
 port: the engine's packer and copy-out, a DMA unit), streams the vector
 unit's operations and overlaps attention's heads with the engine; the
-CPU runs at 54 MHz, the model's vocabulary is cut to what the screen
-shows, and the question is read while it is typed. A token is now
+CPU runs at 54 MHz, the screen shows Chinese, Japanese, Korean,
+Cyrillic, Greek, mathematics and emoji from a glyph cache, the model's
+vocabulary is cut to what the screen shows, and the question is read
+while it is typed. A token is now
 mostly the engine streaming the weights (80%).
 
 Known limits:
@@ -76,7 +84,7 @@ Known limits:
 ```
 git clone --recursive <this repository>
 make ref                                        # the PC reference engine
-python3 tools/mlm_convert.py gguf Bonsai-1.7B-Q1_0.gguf build/models/bonsai.mlm   # 230 MB
+python3 tools/mlm_convert.py gguf Bonsai-1.7B-Q1_0.gguf build/models/bonsai.mlm   # 244 MB
 ./ref/mlm_run build/models/bonsai.mlm -i "The capital of France is" -n 16 -t 0
 tools/mkcard.sh /media/you/CARD build/models/bonsai.mlm     # FAT32 -> BONSAI.MLM
 openFPGALoader -c dirtyJtag build/sergei_ml2_mem90/machllm.bit
@@ -107,4 +115,7 @@ placed design in seconds with `make fwbit`).
 
 Same as Zeitlos: see [LICENSE.md](LICENSE.md). Zeitlos is a pinned
 submodule (`ext/zeitlos`); files forked from it say so in their header.
-Model weights keep their own licences (Bonsai 1.7B: Apache-2.0).
+Model weights keep their own licences (Bonsai 1.7B: Apache-2.0). The
+screen's glyphs are GNU Unifont 16.0.02 (`tools/font/unifont`), under the
+SIL Open Font License 1.1 or the GPL 2+ with the font embedding
+exception (see its COPYING).

@@ -90,7 +90,10 @@ typedef struct {
 	mlm_tensor_t head;    /* vocab x dim; same offset as emb when tied */
 	uint32_t im_start_id, im_end_id; /* Qwen chat specials, or ~0 */
 	uint32_t think_id, think_end_id; /* Qwen3 <think> </think>, or ~0 */
-	uint32_t reserved[14];
+	uint32_t glyph_off;   /* the screen's glyph table (tools/glyphs.py), 0: none */
+	uint32_t glyph_n;
+	uint32_t vocab_core;  /* the head's first rows, the core vocabulary (0: all) */
+	uint32_t reserved[11];
 } mlm_header_t;
 
 /* Tokenizer block at tok_off:

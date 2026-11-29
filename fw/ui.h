@@ -22,4 +22,7 @@ void ui_out(uint8_t b);
 void ui_answer_end(void);
 void ui_clear(void);
 void ui_welcome_off(void);
+/* the model image's glyph table (n glyphs, 0: none) and 200 KB of main
+ * memory for the glyph cache's bookkeeping */
+void ui_glyphs(const void *block, uint32_t n, void *scratch);
 #endif

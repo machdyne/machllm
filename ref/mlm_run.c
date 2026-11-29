@@ -116,7 +116,7 @@ static void put_tok(mlm_ctx_t *m, uint32_t prev, uint32_t tok)
 int main(int argc, char **argv)
 {
 	const char *path = 0, *prompt = "", *ids = 0;
-	int steps = 64, ctx = 0, dump = 0, quiet = 0, chat = 0, rw = 0;
+	int steps = 64, ctx = 0, dump = 0, quiet = 0, chat = 0, rw = 0, core = 0;
 	double temp = 0.0, topp = 0.9;
 	uint32_t seed = 1;
 	for (int i = 1; i < argc; i++) {
@@ -132,6 +132,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "-chat")) chat = 1;
 		else if (!strcmp(argv[i], "-rw") && i + 1 < argc) rw = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "-think")) chat = 2;
+		else if (!strcmp(argv[i], "-core")) core = 1;
 		else path = argv[i];
 	}
 	if (!path) { fprintf(stderr, "usage: mlm_run model.mlm [options]\n"); return 1; }
@@ -150,6 +151,7 @@ int main(int argc, char **argv)
 	int rc = mlm_init(&m, (uint32_t)ctx);
 	if (rc) { fprintf(stderr, "mlm_init: %d\n", rc); return 1; }
 	const mlm_header_t *h = m.hdr;
+	if (core) m.head_rows = h->vocab_core;   /* -core: the head's core rows only, as the firmware by default */
 	if (!quiet)
 		fprintf(stderr, "%s: %u bytes, dim %u, layers %u, heads %u/%u, vocab %u, ctx %u, mem %u MB\n",
 		        (const char *)mem + h->name_off, (unsigned)n, h->dim, h->n_layers, h->n_heads,

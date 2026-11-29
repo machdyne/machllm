@@ -41,7 +41,7 @@ domain, 48 MHz). See [usage.md](usage.md).
 | 0x7100_0000 | UART | +0 data, +4 status, +8 divisor |
 | 0x7200_0000 | SD | see [sd.md](sd.md) |
 | 0x7300_0000 | VU | vector unit, see [vu.md](vu.md) |
-| 0x7600_0000 | UI | the screen's 2,000 cells, ID "UI01", ROWBG, the keyboard (`rtl/mlm_ui.v`; `UI=1`) |
+| 0x7600_0000 | UI | the screen's 2,000 cells, ID "UI02", ROWBG, the keyboard, the glyph cache's GADR/GDAT (`rtl/mlm_ui.v`; `UI=1`) |
 | 0x8000_0000 | ENGINE | see [engine.md](engine.md) |
 | 0x8100_0000 | DMA | main memory <-> RAM, see [memory.md](memory.md) |
 
@@ -70,23 +70,51 @@ answers (~20 CPU cycles across the crossing).
 
 | | Used | Of | |
 |---|---|---|---|
-| LUT4 (TRELLIS_COMB) | 34,546 | 43,848 | 78% |
-| flip-flops (TRELLIS_FF) | 16,852 | 43,848 | 38% |
-| block RAM (DP16KD) | 101 | 108 | 93% |
-| multipliers (MULT18X18D) | 39 | 72 | 54% |
+| LUT4 (TRELLIS_COMB) | 34,952 | 43,848 | 79% |
+| flip-flops (TRELLIS_FF) | 17,221 | 43,848 | 39% |
+| block RAM (DP16KD) | 106 | 108 | 98% |
+| multipliers (MULT18X18D) | 40 | 72 | 55% |
 
-Timing (seed 3): memory side 93.0 MHz (90.0 needed), CPU 57.6 (54.0),
-pixel clock 58.1 (25.2). The CPU at 60 (540 / 9) reaches 57.6: its
-slowest path is a load from the RAM's block-RAM output through the
-CPU's late result into write-back, and the fix (a load answered a cycle
-later) costs about as many cycles as 60 MHz gains.
+Timing (seed 3):
+
+| | memory side (90.0 needed) | CPU (54.0) | pixel clock (25.2) |
+|---|---|---|---|
+| Sergei ML2 | 94.2 MHz | 55.8 | 52.6 |
+| Mozart ML2 | 94.1 MHz | 56.3 | 52.9 |
+
+The CPU's two slowest paths are structural: a load from the main RAM
+into the CPU's late result, and the vector unit's writes into it, both
+across the whole chip (the RAM's 48 block RAMs fill nearly every block
+RAM site). The fix would be a cycle more on loads and on the vector
+unit's RAM accesses; 54 MHz with ~3-4% margin was chosen instead (60
+reaches ~57).
+
+For timing, at the same latency and bit-exact in every simulation:
+
+- the main RAM is 16 slices of 2 bits (each 24,576 x 2 is three block
+  RAMs in their 8192 x 2 mode), so a read chooses among 3 blocks, not 24
+  (`rtl/mlm_soc.v`; each slice loads FW.hex.a .. .p, `tools/hexslice.py`;
+  ecpbram matches the slices as before); the engine's output RAM is 32
+  slices of 8192 x 2, one block each, with no read multiplexer;
+- the multipliers take their operands straight from the registers that
+  hold them and register their products twice (`mlm_mul18s`/`mlm_mul16r`
+  PI 0, PO 2): the DSP blocks sit far from the logic, and each long
+  route gets a cycle of its own; the GLU's table product is t1 gf - t0 gf
+  from two DSPs with their own operand registers;
+- the vector unit's 34 x 34 product and the CPU's fast multiply
+  (`rtl/fork/zeitlos32_muldiv_lean.v`, a fork of Zeitlos's; `sim/muldiv`
+  checks it against the original) register four 17 x 17 partial products
+  as they leave the DSPs and add them in the next step;
+- the DMA unit's end-of-row and end-of-loop comparisons, the vector
+  unit's `split` and the packer's block bit length are registered.
 
 Block RAM: firmware RAM 48 (both of its ports used: the CPU's and the
 memory side's), the engine's output memory, input memory (16 narrow
 banks), the sigmoid table, the controller and SD buffers. Block RAM is the scarce resource
-now. The screen and keyboard (`UI=1`) take one: the 80 x 25 cells (9
-bits each: a 7-bit character and a 2-bit colour) fill one 2048 x 9
-block RAM; the 8x16 font and the USB core's ROM are in logic. They add
+now. The screen and keyboard (`UI=1`) take six: the 80 x 25 cells (12
+bits each: a 10-bit glyph and a 2-bit colour) two, the glyph cache
+(512 tiles of 8x16, written by the CPU) four; the ASCII font and the
+USB core's ROM are in logic. They add
 ~2,000 LUTs and two clocks (a second PLL for 25.2 / 126 MHz; 12 MHz for
 USB from the first), and nothing to the memory side.
 

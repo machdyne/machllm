@@ -11,9 +11,8 @@
 BOARD ?= sergei_ml2
 # placement seed and placer options. With the screen (UI=1): MEM_MHZ=75
 # meets timing with seed 3; MEM_MHZ=90 with seed 3 and a stronger timing
-# weight: Sergei ML2 memory side 93.0 MHz, CPU 57.6 (54 needed); Mozart
-# ML2 91.9 and 56.2 (its earlier seed 6 now reaches 88.1, seed 7 misses
-# the CPU's 54).
+# weight: Sergei ML2 memory side 94.2 MHz, CPU 55.8 (54 needed); Mozart
+# ML2 94.1 and 56.3.
 # Results depend on the nextpnr version (these: yowasp-nextpnr-ecp5).
 SEED ?= 3
 # the firmware's per-section profiler (:v); off on boards: its RAM is the
@@ -61,7 +60,7 @@ RTL = $(TOP) rtl/mlm_soc.v rtl/mlm_dma.v rtl/mlm_vu.v rtl/mlm_engine.v rtl/mlm_m
       $(Z)/mem/ddr3_phy_ecp5.v rtl/mem/mlm_ddr3_rdasm.v rtl/mem/mlm_ddr3_clk.v rtl/mem/mlm_pll.v $(Z)/mem/ddr3_phy_init.v \
       $(Z)/clk/pll2.v $(Z)/cpu/zeitlos32ps/zeitlos32ps.v $(Z)/cpu/zeitlos32ps/zeitlos32ps_alu.v \
       $(Z)/cpu/zeitlos32/zeitlos32_decode.v $(Z)/cpu/zeitlos32/zeitlos32_lsu.v \
-      $(Z)/cpu/zeitlos32/zeitlos32_muldiv_lean.v \
+      rtl/fork/zeitlos32_muldiv_lean.v \
       rtl/mlm_ui.v rtl/mlm_hid_rom.v rtl/mem/mlm_vpll.v $(Z)/ext/usb_hid_host/src/usb_hid_host.v
 RTL_INC += rtl/mlm_font8x16.hex
 
@@ -82,6 +81,7 @@ RAM_WORDS = 24576
 $(OUT)/fw_rand.hex:
 	mkdir -p $(OUT)
 	$(ECPBRAM) -g $@ -w 32 -d $(RAM_WORDS) -s 1
+	python3 tools/hexslice.py $@
 
 $(OUT)/fw_pad.hex: $(OUT)/fw.hex
 	python3 -c "import sys; w=[l.strip() for l in open(sys.argv[1]) if l.strip()]; \
@@ -128,6 +128,8 @@ test: ref
 	$(MAKE) -C sim/sd test
 	$(MAKE) -C sim/vu test
 	$(MAKE) -C sim/rdasm test
+	$(MAKE) -C sim/muldiv test
+	$(MAKE) -C sim/ui test
 	$(MAKE) -C sim/soc test
 
 .PHONY: all fw fwbit ref test

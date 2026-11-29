@@ -58,9 +58,16 @@ def main():
         c, s = cos[:, None, :], sin[:, None, :]
         return np.concatenate([x1 * c - x2 * s, x2 * c + x1 * s], -1)
 
-    emb_d, emb_b = g.q1_0('token_embd.weight')
+    # the embedding (and head): 1-bit (Q1_0) or ternary (Q2_0) codes, as signs
+    # -1/+1 or -1/0/+1, with one scale per 128
+    if g.tensors['token_embd.weight'][1] == 42:
+        emb_d, emb_q = g.q2_0('token_embd.weight')
+        sgn = lambda r: emb_q[r].astype(np.float32) - 1.0
+    else:
+        emb_d, emb_b = g.q1_0('token_embd.weight')
+        sgn = lambda r: np.where(emb_b[r], 1.0, -1.0).astype(np.float32)
     def emb_row(t):
-        return np.where(emb_b[t], 1.0, -1.0).astype(np.float32) * np.repeat(emb_d[t], 128)
+        return sgn(t) * np.repeat(emb_d[t], 128)
     x = np.stack([emb_row(t) for t in ids])
     D = lambda w, v: print('%s: rms %.5f  %s' % (w, float(np.sqrt((v[0] ** 2).mean())), ' '.join('%.5f' % z for z in v[0][:6])))
     D('emb', x)
@@ -95,12 +102,12 @@ def main():
         sys.stderr.write('\rlayer %d/%d' % (l + 1, L)); sys.stderr.flush()
     sys.stderr.write('\n')
     h = rms(x, W('output_norm.weight'), eps)
-    # logits in pieces (the head is the 1-bit embedding)
-    V = emb_b.shape[0]
+    # logits in pieces (the head is the embedding)
+    V = emb_d.shape[0]
     logits = np.empty((T, V), np.float32)
     for r0 in range(0, V, 8192):
         r1 = min(V, r0 + 8192)
-        blk = np.where(emb_b[r0:r1], 1.0, -1.0).astype(np.float32) * np.repeat(emb_d[r0:r1], 128, -1)
+        blk = sgn(slice(r0, r1)) * np.repeat(emb_d[r0:r1], 128, -1)
         logits[:, r0:r1] = h @ blk.T
     for t in range(T):
         top = np.argsort(-logits[t])[:5]
